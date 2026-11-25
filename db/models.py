@@ -1,3 +1,5 @@
+from datetime import datetime
+
 from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import relationship
@@ -31,3 +33,17 @@ class FileCommit(Base):
   diff_text = Column(Text)
   file = relationship('CodeFile')
   commit = relationship('Commit')
+
+
+class Review(Base):
+  """The latest generated review for one file change. At most one per file_commit."""
+  __tablename__ = 'reviews'
+  id = Column(Integer, primary_key=True)
+  file_commit_id = Column(Integer, ForeignKey('file_commits.id'), nullable=False, unique=True)
+  # Hash of everything sent to the model. A different hash means the stored
+  # review is stale (diff, context, prompt or model changed).
+  input_hash = Column(String, nullable=False)
+  model = Column(String)
+  review_text = Column(Text, nullable=False)
+  created_at = Column(DateTime, default=datetime.now)
+  file_commit = relationship('FileCommit')

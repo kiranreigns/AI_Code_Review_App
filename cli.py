@@ -3,6 +3,9 @@
     python main.py scan [PATH] [--max-commits N] [--reset]
     python main.py review COMMIT [--format markdown] [--output FILE]
     python main.py review --last N
+
+Reviews are stored, so repeating a review of unchanged input makes no API
+call. Use --refresh to regenerate.
 """
 
 import argparse
@@ -73,7 +76,7 @@ def cmd_review(args) -> int:
     init_db()
     session = get_session()
     try:
-        pipeline = ReviewPipeline(session, LLMClient())
+        pipeline = ReviewPipeline(session, LLMClient(), refresh=args.refresh)
         if args.last:
             hashes = pipeline.latest_commit_hashes(args.last)
             if not hashes:
@@ -118,6 +121,8 @@ def build_parser() -> argparse.ArgumentParser:
     review.add_argument("commit", nargs="?", help="Commit hash (full or unique prefix)")
     review.add_argument("--last", type=int, metavar="N", help="Review the N most recent stored commits")
     review.add_argument("--format", choices=["text", "markdown"], default="text")
+    review.add_argument("--refresh", action="store_true",
+                        help="Ignore stored reviews and call the model again")
     review.add_argument("-o", "--output", help="Write the review to this file")
     review.set_defaults(func=cmd_review)
     return parser

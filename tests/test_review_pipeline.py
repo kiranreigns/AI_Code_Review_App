@@ -49,6 +49,7 @@ DIFF = "@@ -1,2 +1,2 @@ def f():\n-a\n+b\n c\n"
 
 def fake_llm(**kw):
     llm = mock.Mock()
+    llm.model = kw.get("model", "test-model")
     llm.max_diff_chars = kw.get("max_diff_chars", 20000)
     llm.review_diff.side_effect = kw.get("side_effect", lambda path, diff, commit_message=None, context=None: f"review of {path}")
     return llm

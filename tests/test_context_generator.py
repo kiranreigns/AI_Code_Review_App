@@ -128,7 +128,7 @@ def test_invalid_config(session, kw):
 def test_pipeline_passes_context_to_llm(session):
     add_change(session, "aaaaaaa1", 1, message="earlier")
     add_change(session, "bbbbbbb2", 2, message="current")
-    llm = mock.Mock(max_diff_chars=20000)
+    llm = mock.Mock(max_diff_chars=20000, model="test-model")
     llm.review_diff.return_value = "ok"
     ReviewPipeline(session, llm).review_commit("bbbbbbb")
     ctx = llm.review_diff.call_args.kwargs["context"]
