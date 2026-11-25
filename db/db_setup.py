@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from db.database import get_session, init_db
+from db.database import get_session, reset_db
 from db.models import CodeFile
 
 
@@ -8,8 +8,8 @@ def setup_database():
     """
     Initialize the database and populate it with initial test data.
     """
-    # Initialize the database
-    init_db()
+    # Start from a clean database
+    reset_db()
 
     # Get a database session
     session = get_session()

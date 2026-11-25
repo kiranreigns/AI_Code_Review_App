@@ -4,9 +4,7 @@ Flow: look up the commit -> load its file diffs from the database -> parse each
 diff -> skip what can't be reviewed -> split large diffs by hunk -> ask the LLM.
 """
 
-import argparse
 import logging
-import os
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -94,6 +92,11 @@ class ReviewPipeline:
             raise CommitNotFoundError(f"{commit_hash!r} matches {len(matches)} commits")
         return matches[0]
 
+    def latest_commit_hashes(self, n: int) -> list[str]:
+        """Hashes of the n most recent stored commits, newest first."""
+        rows = self.session.query(Commit).order_by(Commit.date.desc()).limit(n).all()
+        return [c.hash for c in rows]
+
     def review_commit(self, commit_hash: str) -> CommitReview:
         """
         Review every changed file of a commit.
@@ -157,26 +160,16 @@ def format_review(result: CommitReview) -> str:
     return "\n".join(lines)
 
 
-def main():
-    from db.database import get_session
-
-    parser = argparse.ArgumentParser(description="Review a stored commit with the LLM")
-    parser.add_argument("commit", help="Commit hash (full or unique prefix)")
-    args = parser.parse_args()
-
-    if not os.getenv("OPENAI_API_KEY"):
-        raise SystemExit("Error: OPENAI_API_KEY is not set (add it to .env).")
-
-    session = get_session()
-    try:
-        result = ReviewPipeline(session).review_commit(args.commit)
-    except (CommitNotFoundError, LLMError) as e:
-        raise SystemExit(f"Error: {e}")
-    finally:
-        session.close()
-    print(format_review(result))
-
-
-if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
-    main()
+def format_review_markdown(result: CommitReview) -> str:
+    """Render a CommitReview as Markdown."""
+    title = result.message.splitlines()[0] if result.message else ""
+    lines = [f"# Review of `{result.commit_hash[:10]}`: {title}"]
+    for f in result.files:
+        lines.append(f"\n## `{f.file_path}`\n")
+        if f.review:
+            lines.append(f.review)
+        elif f.skipped_reason:
+            lines.append(f"_Skipped: {f.skipped_reason}_")
+        else:
+            lines.append(f"**Error:** {f.error}")
+    return "\n".join(lines)
