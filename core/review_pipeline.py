@@ -8,6 +8,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Optional
 
+from core.context_generator import ContextGenerator
 from core.diff_parser import FileDiff, parse_diff
 from db.models import Commit, FileCommit
 from services.llm_client import LLMAuthError, LLMClient, LLMError
@@ -75,9 +76,15 @@ def skip_reason(file_diff: FileDiff) -> Optional[str]:
 
 
 class ReviewPipeline:
-    def __init__(self, session, llm: Optional[LLMClient] = None):
+    def __init__(
+        self,
+        session,
+        llm: Optional[LLMClient] = None,
+        context_generator: Optional[ContextGenerator] = None,
+    ):
         self.session = session
         self.llm = llm or LLMClient()
+        self.context_generator = context_generator or ContextGenerator(session)
 
     def find_commit(self, commit_hash: str) -> Commit:
         """Find a stored commit by full hash or unique prefix."""
@@ -132,11 +139,14 @@ class ReviewPipeline:
         if reason:
             return FileReview(path, skipped_reason=reason)
 
+        context = self.context_generator.generate(fc, file_diff)
         chunks = split_into_chunks(file_diff, self.llm.max_diff_chars)
         parts = []
         try:
             for i, chunk in enumerate(chunks, start=1):
-                review = self.llm.review_diff(path, chunk, commit_message=commit.message)
+                review = self.llm.review_diff(
+                    path, chunk, commit_message=commit.message, context=context
+                )
                 parts.append(f"(Part {i}/{len(chunks)})\n{review}" if len(chunks) > 1 else review)
         except LLMAuthError:
             raise

@@ -30,7 +30,7 @@ def session(tmp_path, monkeypatch):
 def fake_llm(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "test")
     llm = mock.Mock(max_diff_chars=20000)
-    llm.review_diff.side_effect = lambda path, diff, commit_message=None: f"review of {path}"
+    llm.review_diff.side_effect = lambda path, diff, commit_message=None, context=None: f"review of {path}"
     monkeypatch.setattr(cli, "LLMClient", lambda: llm)
     return llm
 

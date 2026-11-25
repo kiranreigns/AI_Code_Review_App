@@ -50,7 +50,7 @@ DIFF = "@@ -1,2 +1,2 @@ def f():\n-a\n+b\n c\n"
 def fake_llm(**kw):
     llm = mock.Mock()
     llm.max_diff_chars = kw.get("max_diff_chars", 20000)
-    llm.review_diff.side_effect = kw.get("side_effect", lambda path, diff, commit_message=None: f"review of {path}")
+    llm.review_diff.side_effect = kw.get("side_effect", lambda path, diff, commit_message=None, context=None: f"review of {path}")
     return llm
 
 
@@ -140,7 +140,7 @@ def test_skips_deleted_and_empty_diffs(session):
 def test_one_failure_does_not_stop_others(session):
     seed(session, {"a.py": DIFF, "b.py": DIFF})
 
-    def effect(path, diff, commit_message=None):
+    def effect(path, diff, commit_message=None, context=None):
         if path == "a.py":
             raise LLMError("boom")
         return "ok"
