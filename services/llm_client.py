@@ -41,6 +41,10 @@ class LLMError(Exception):
     """Raised when the LLM could not produce a response."""
 
 
+class LLMAuthError(LLMError):
+    """Raised when the API key is missing or invalid. Retrying won't help."""
+
+
 class LLMClient:
     """Reusable wrapper around the OpenAI client with retries and error handling."""
 
@@ -117,7 +121,7 @@ class LLMClient:
                 time.sleep(delay)
                 continue
             except openai.AuthenticationError as e:
-                raise LLMError("Authentication failed. Check OPENAI_API_KEY.") from e
+                raise LLMAuthError("Authentication failed. Check OPENAI_API_KEY.") from e
             except openai.APIError as e:
                 raise LLMError(f"OpenAI API error: {e}") from e
 

@@ -1,6 +1,7 @@
 from core.scanner import RepositoryScanner
 from db.database import get_session, init_db
 from db.models import CodeFile, Commit
+from core.storage import store_file_commits
 from git_extractor import GitHistoryExtractor
 
 
@@ -48,6 +49,11 @@ def populate_database(repo_path, session):
         date=commit.date
       ))
   session.commit()
+
+  # store per-file diffs
+  stats = store_file_commits(git_extractor.file_changes, session)
+  print(f"Stored {stats['added']} file diffs "
+        f"({stats['existing']} already stored, {stats['skipped']} skipped).")
 
 
 if __name__ == "__main__":
