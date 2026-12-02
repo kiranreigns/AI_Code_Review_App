@@ -2,7 +2,7 @@
 
     python main.py scan [PATH] [--max-commits N] [--reset]
     python main.py review COMMIT [--format markdown] [--output FILE]
-    python main.py review --last N
+    python main.py review --last N [--workers N] [--max-files N]
 
 Reviews are stored, so repeating a review of unchanged input makes no API
 call. Use --refresh to regenerate.
@@ -17,9 +17,9 @@ from collections import Counter
 from git.exc import InvalidGitRepositoryError, NoSuchPathError
 
 from core.db_population import populate_database
-from core.review_pipeline import (
+from core.review_engine import (
     CommitNotFoundError,
-    ReviewPipeline,
+    ReviewEngine,
     format_review,
     format_review_markdown,
 )
@@ -69,16 +69,33 @@ def cmd_review(args) -> int:
     if args.last is not None and args.last < 1:
         print("Error: --last must be at least 1.", file=sys.stderr)
         return 2
+    if args.workers < 1:
+        print("Error: --workers must be at least 1.", file=sys.stderr)
+        return 2
+    if args.max_files is not None and args.max_files < 1:
+        print("Error: --max-files must be at least 1.", file=sys.stderr)
+        return 2
     if not os.getenv("OPENAI_API_KEY"):
         print("Error: OPENAI_API_KEY is not set (add it to .env).", file=sys.stderr)
         return 1
 
+    def show_progress(done, total, file_review):
+        status = "ok" if file_review.review else "failed"
+        print(f"[{done}/{total}] {file_review.file_path}: {status}", file=sys.stderr)
+
     init_db()
     session = get_session()
     try:
-        pipeline = ReviewPipeline(session, LLMClient(), refresh=args.refresh)
+        engine = ReviewEngine(
+            session,
+            LLMClient(),
+            refresh=args.refresh,
+            max_workers=args.workers,
+            max_files=args.max_files,
+            progress=show_progress,
+        )
         if args.last:
-            hashes = pipeline.latest_commit_hashes(args.last)
+            hashes = engine.latest_commit_hashes(args.last)
             if not hashes:
                 print("Error: no commits stored. Run `scan` first.", file=sys.stderr)
                 return 1
@@ -86,10 +103,8 @@ def cmd_review(args) -> int:
             hashes = [args.commit]
 
         render = format_review_markdown if args.format == "markdown" else format_review
-        sections = []
-        for h in hashes:
-            print(f"Reviewing {h[:10]}...", file=sys.stderr)
-            sections.append(render(pipeline.review_commit(h)))
+        sections = [render(r) for r in engine.review_commits(hashes)]
+        stats = engine.stats
     except (CommitNotFoundError, LLMError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
@@ -103,7 +118,15 @@ def cmd_review(args) -> int:
         print(f"Wrote review to {args.output}", file=sys.stderr)
     else:
         print(output)
-    return 0
+
+    print(
+        f"Done: {stats.reviewed} reviewed, {stats.cached} stored, "
+        f"{stats.skipped} skipped, {stats.failed} failed.",
+        file=sys.stderr,
+    )
+    if stats.aborted_reason:
+        print(f"Run stopped early: {stats.aborted_reason}.", file=sys.stderr)
+    return 1 if stats.failed or stats.aborted_reason else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -121,6 +144,10 @@ def build_parser() -> argparse.ArgumentParser:
     review.add_argument("commit", nargs="?", help="Commit hash (full or unique prefix)")
     review.add_argument("--last", type=int, metavar="N", help="Review the N most recent stored commits")
     review.add_argument("--format", choices=["text", "markdown"], default="text")
+    review.add_argument("--workers", type=int, default=4,
+                        help="Parallel model calls (default: 4)")
+    review.add_argument("--max-files", type=int, metavar="N",
+                        help="Send at most N files to the model in this run (limits cost)")
     review.add_argument("--refresh", action="store_true",
                         help="Ignore stored reviews and call the model again")
     review.add_argument("-o", "--output", help="Write the review to this file")

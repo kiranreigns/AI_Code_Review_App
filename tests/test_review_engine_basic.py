@@ -8,9 +8,9 @@ from sqlalchemy.orm import sessionmaker
 
 from core.db_population import populate_database
 from core.diff_parser import parse_diff
-from core.review_pipeline import (
+from core.review_engine import (
     CommitNotFoundError,
-    ReviewPipeline,
+    ReviewEngine,
     format_review,
     skip_reason,
     split_into_chunks,
@@ -123,7 +123,7 @@ def test_skip_reason_binary():
 def test_review_commit_reviews_each_file(session):
     seed(session, {"a.py": DIFF, "b.py": DIFF})
     llm = fake_llm()
-    result = ReviewPipeline(session, llm).review_commit("abc123")  # prefix works
+    result = ReviewEngine(session, llm).review_commit("abc123")  # prefix works
     assert [f.file_path for f in result.files] == ["a.py", "b.py"]
     assert [f.review for f in result.files] == ["review of a.py", "review of b.py"]
     assert llm.review_diff.call_args.kwargs["commit_message"] == "fix things"
@@ -132,7 +132,7 @@ def test_review_commit_reviews_each_file(session):
 def test_skips_deleted_and_empty_diffs(session):
     seed(session, {"d.py": "@@ -1,2 +0,0 @@\n-a\n-b\n", "e.py": ""})
     llm = fake_llm()
-    result = ReviewPipeline(session, llm).review_commit("abc123def")
+    result = ReviewEngine(session, llm).review_commit("abc123def")
     reasons = {f.file_path: f.skipped_reason for f in result.files}
     assert reasons == {"d.py": "deleted file", "e.py": "no changes"}
     llm.review_diff.assert_not_called()
@@ -146,7 +146,7 @@ def test_one_failure_does_not_stop_others(session):
             raise LLMError("boom")
         return "ok"
 
-    result = ReviewPipeline(session, fake_llm(side_effect=effect)).review_commit("abc123")
+    result = ReviewEngine(session, fake_llm(side_effect=effect)).review_commit("abc123")
     a, b = result.files
     assert a.error == "boom" and a.review is None
     assert b.review == "ok"
@@ -156,7 +156,7 @@ def test_auth_error_aborts(session):
     seed(session, {"a.py": DIFF, "b.py": DIFF})
     llm = fake_llm(side_effect=LLMAuthError("bad key"))
     with pytest.raises(LLMAuthError):
-        ReviewPipeline(session, llm).review_commit("abc123")
+        ReviewEngine(session, llm).review_commit("abc123")
     assert llm.review_diff.call_count == 1
 
 
@@ -164,7 +164,7 @@ def test_large_diff_reviewed_in_parts(session):
     big = "".join(f"@@ -{i},1 +{i},1 @@\n-a\n+b\n" for i in (1, 10, 20))
     seed(session, {"a.py": big})
     llm = fake_llm(max_diff_chars=30)
-    result = ReviewPipeline(session, llm).review_commit("abc123")
+    result = ReviewEngine(session, llm).review_commit("abc123")
     assert llm.review_diff.call_count == 3
     assert "(Part 1/3)" in result.files[0].review and "(Part 3/3)" in result.files[0].review
 
@@ -173,17 +173,17 @@ def test_large_diff_reviewed_in_parts(session):
 def test_unknown_commit(session, h):
     seed(session, {"a.py": DIFF})
     with pytest.raises(CommitNotFoundError):
-        ReviewPipeline(session, fake_llm()).review_commit(h)
+        ReviewEngine(session, fake_llm()).review_commit(h)
 
 
 def test_ambiguous_prefix(session):
     session.add_all([Commit(hash="aa1", message="m"), Commit(hash="aa2", message="m")])
     session.commit()
     with pytest.raises(CommitNotFoundError, match="2 commits"):
-        ReviewPipeline(session, fake_llm()).find_commit("aa")
+        ReviewEngine(session, fake_llm()).find_commit("aa")
 
 
 def test_format_review(session):
     seed(session, {"a.py": DIFF, "d.py": "@@ -1,1 +0,0 @@\n-a\n"})
-    out = format_review(ReviewPipeline(session, fake_llm()).review_commit("abc123"))
+    out = format_review(ReviewEngine(session, fake_llm()).review_commit("abc123"))
     assert "=== a.py ===" in out and "review of a.py" in out and "Skipped: deleted file" in out

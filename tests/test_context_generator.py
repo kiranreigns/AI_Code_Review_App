@@ -7,7 +7,7 @@ from sqlalchemy.orm import sessionmaker
 
 from core.context_generator import ContextGenerator
 from core.diff_parser import FileDiff, parse_diff
-from core.review_pipeline import ReviewPipeline
+from core.review_engine import ReviewEngine
 from db.models import Base, CodeFile, Commit, FileCommit
 
 CONTENT = "\n".join(f"line{i}" for i in range(1, 101))
@@ -130,7 +130,7 @@ def test_pipeline_passes_context_to_llm(session):
     add_change(session, "bbbbbbb2", 2, message="current")
     llm = mock.Mock(max_diff_chars=20000, model="test-model")
     llm.review_diff.return_value = "ok"
-    ReviewPipeline(session, llm).review_commit("bbbbbbb")
+    ReviewEngine(session, llm).review_commit("bbbbbbb")
     ctx = llm.review_diff.call_args.kwargs["context"]
     assert "earlier" in ctx and "Surrounding code" in ctx
 

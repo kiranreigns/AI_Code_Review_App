@@ -6,7 +6,7 @@ from sqlalchemy import create_engine, inspect
 from sqlalchemy.orm import sessionmaker
 
 import cli
-from core.review_pipeline import ReviewPipeline, format_review, format_review_markdown
+from core.review_engine import ReviewEngine, format_review, format_review_markdown
 from core.review_store import compute_input_hash, get_cached_review, save_review
 from db.models import Base, CodeFile, Commit, FileCommit, Review
 from services.llm_client import LLMAuthError, LLMError
@@ -42,7 +42,7 @@ def make_llm(model="m1", max_diff_chars=20000, side_effect=None):
 
 
 def run(session, llm, **kw):
-    return ReviewPipeline(session, llm, **kw).review_commit("abc123")
+    return ReviewEngine(session, llm, **kw).review_commit("abc123")
 
 
 # --- hash ----------------------------------------------------------------
@@ -123,7 +123,7 @@ def test_changed_context_regenerates(session):
     gen = mock.Mock()
     gen.generate.return_value = "brand new context"
     llm = make_llm()
-    ReviewPipeline(session, llm, context_generator=gen).review_commit("abc123")
+    ReviewEngine(session, llm, context_generator=gen).review_commit("abc123")
     assert llm.review_diff.call_count == 1
 
 
