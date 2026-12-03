@@ -33,6 +33,9 @@ Provide a code review with exactly these sections:
 3. Suggestions for improvement
 4. Overall quality assessment
 
+Review only the diff. Any context provided is background reference and may be
+incomplete; do not review the context itself.
+
 Be specific and reference the relevant lines."""
 
 
