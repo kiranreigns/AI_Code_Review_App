@@ -7,7 +7,7 @@ adds:
   - related files: what it imports, what imports it, what else changed in this
     commit, and what has often changed together with it
   - a short API outline of the files it imports
-  - the surrounding code around each hunk
+  - the code around each hunk (only lines the diff doesn't already show)
 
 Sections are listed here in priority order. When the context exceeds its budget
 the lowest-priority sections are cut first.
@@ -145,17 +145,31 @@ class ContextGenerator:
         if not self._is_latest_change(fc) or not (fc.file.content or "").strip():
             return ""
         code = fc.file.content.splitlines()
-        windows = self._merge_windows(
-            [
-                (max(1, h.new_start - self.code_padding),
-                 min(len(code), h.new_start + max(h.new_count, 1) - 1 + self.code_padding))
-                for h in file_diff.hunks
-                if h.new_count > 0
-            ]
-        )
+
+        # The diff already shows each hunk's own lines (changes plus a few
+        # context lines), so only the padding around the hunks is new
+        # information. Showing the hunk again would just spend the budget.
+        covered: set[int] = set()
+        wanted: set[int] = set()
+        for h in file_diff.hunks:
+            if h.new_count > 0:
+                start, end = h.new_start, h.new_start + h.new_count - 1
+            elif h.new_start > 0:
+                # Pure deletion: new_start is the line just before the removed
+                # code, so the hunk has no lines of its own in the new file.
+                start, end = h.new_start + 1, h.new_start
+            else:
+                continue  # the whole file was removed
+            covered.update(range(start, end + 1))
+            wanted.update(range(start - self.code_padding, start))
+            wanted.update(range(end + 1, end + 1 + self.code_padding))
+
+        shown = sorted(n for n in wanted if 1 <= n <= len(code) and n not in covered)
+        windows = self._group_consecutive(shown)
         if not windows:
             return ""
-        out = ["Surrounding code in the current version of the file:"]
+        out = ["Surrounding code in the current version of the file "
+               "(only lines the diff does not already show):"]
         for start, end in windows:
             out.append(f"--- lines {start}-{end} ---")
             out.extend(f"{n:>4} | {code[n - 1]}" for n in range(start, end + 1))
@@ -221,14 +235,15 @@ class ContextGenerator:
         return later is None
 
     @staticmethod
-    def _merge_windows(windows: list[tuple[int, int]]) -> list[tuple[int, int]]:
-        merged: list[list[int]] = []
-        for start, end in sorted(windows):
-            if merged and start <= merged[-1][1] + 1:
-                merged[-1][1] = max(merged[-1][1], end)
+    def _group_consecutive(numbers: list[int]) -> list[tuple[int, int]]:
+        """Turn sorted line numbers into (first, last) runs of consecutive lines."""
+        runs: list[list[int]] = []
+        for n in numbers:
+            if runs and n == runs[-1][1] + 1:
+                runs[-1][1] = n
             else:
-                merged.append([start, end])
-        return [(s, e) for s, e in merged]
+                runs.append([n, n])
+        return [(first, last) for first, last in runs]
 
     def _fit(self, sections: list[str]) -> str:
         """Join sections in priority order, cutting whatever exceeds the budget."""

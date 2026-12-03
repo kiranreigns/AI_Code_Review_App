@@ -74,8 +74,17 @@ def test_history_limit(session):
 
 def test_surrounding_code_for_latest_change(session):
     ctx = gen(session, add_change(session, "h1", 1), code_padding=2)
-    assert "lines 48-54" in ctx
+    # the hunk covers new lines 50-52, so only the padding around it is shown
+    assert "--- lines 48-49 ---" in ctx and "--- lines 53-54 ---" in ctx
     assert "  48 | line48" in ctx and "  54 | line54" in ctx and "line55" not in ctx
+
+
+def test_surrounding_code_does_not_repeat_the_diff(session):
+    ctx = gen(session, add_change(session, "h1", 1), code_padding=5)
+    code_section = ctx.split("Surrounding code")[1]
+    for n in (50, 51, 52):  # lines inside the hunk are already in the diff
+        assert f"line{n}\n" not in code_section + "\n"
+    assert "line49" in code_section and "line53" in code_section
 
 
 def test_no_surrounding_code_when_file_changed_later(session):
@@ -88,16 +97,40 @@ def test_no_surrounding_code_when_date_unknown(session):
     assert "Surrounding code" not in gen(session, add_change(session, "h1", None))
 
 
-def test_overlapping_windows_are_merged(session):
+def test_gap_between_hunks_is_shown_once_and_hunks_are_not(session):
     diff = "@@ -10,1 +10,1 @@\n-a\n+b\n@@ -15,1 +15,1 @@\n-c\n+d\n@@ -90,1 +90,1 @@\n-e\n+f\n"
     ctx = gen(session, add_change(session, "h1", 1, diff=diff), code_padding=3)
-    assert "lines 7-18" in ctx and "lines 87-93" in ctx and ctx.count("--- lines") == 2
+    # lines 10, 15 and 90 are inside hunks. The padding of the first two hunks
+    # overlaps in 12-14, which appears once.
+    for run in ("7-9", "11-14", "16-18", "87-89", "91-93"):
+        assert f"--- lines {run} ---" in ctx
+    assert ctx.count("--- lines") == 5
+    assert "  10 |" not in ctx and "  15 |" not in ctx and "  90 |" not in ctx
 
 
 def test_windows_clamped_to_file_bounds(session):
     diff = "@@ -1,1 +1,1 @@\n-a\n+b\n"
     ctx = gen(session, add_change(session, "h1", 1, diff=diff, content="x\ny\nz"), code_padding=10)
-    assert "lines 1-3" in ctx
+    assert "--- lines 2-3 ---" in ctx and "   1 |" not in ctx
+
+
+def test_large_hunk_does_not_consume_the_code_budget(session):
+    big = "@@ -10,200 +10,200 @@\n" + "".join(f"-old{i}\n+new{i}\n" for i in range(100)) + "".join(f" same{i}\n" for i in range(100))
+    long_file = "\n".join(f"line{i}" for i in range(1, 301))
+    ctx = gen(session, add_change(session, "h1", 1, diff=big, content=long_file), code_padding=3)
+    # only 3 lines before and 3 after the 200-line hunk, not the 200 lines in it
+    assert ctx.count(" | line") == 6
+
+
+def test_mid_file_deletion_shows_code_around_the_deletion_point(session):
+    diff = "@@ -50,3 +49,0 @@\n-a\n-b\n-c\n"  # lines removed after new line 49
+    ctx = gen(session, add_change(session, "h1", 1, diff=diff), code_padding=2)
+    assert "--- lines 48-51 ---" in ctx
+    assert "  49 | line49" in ctx and "  50 | line50" in ctx
+
+
+def test_zero_padding_gives_no_code_section(session):
+    assert "Surrounding code" not in gen(session, add_change(session, "h1", 1), code_padding=0)
 
 
 def test_deleted_hunk_gets_no_code_window(session):
