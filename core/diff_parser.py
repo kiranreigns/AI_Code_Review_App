@@ -31,6 +31,15 @@ class Hunk:
     section: str = ""  # text after the second @@ (usually the enclosing function)
     lines: list[DiffLine] = field(default_factory=list)
 
+    def to_text(self) -> str:
+        """Render the hunk back to unified diff text, including its @@ header."""
+        header = f"@@ -{self.old_start},{self.old_count} +{self.new_start},{self.new_count} @@"
+        if self.section:
+            header += f" {self.section}"
+        prefix = {ADD: "+", REMOVE: "-", CONTEXT: " "}
+        body = [prefix[line.type] + line.content for line in self.lines]
+        return "\n".join([header, *body])
+
     @property
     def added(self) -> list[DiffLine]:
         return [line for line in self.lines if line.type == ADD]

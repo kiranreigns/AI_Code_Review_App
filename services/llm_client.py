@@ -24,8 +24,7 @@ RETRYABLE_ERRORS = (
 REVIEW_PROMPT_TEMPLATE = """Review the following code change and provide feedback.
 
 File: {file_path}
-{context}
-Diff:
+{context}Diff:
 {diff}
 
 Provide a code review with exactly these sections:
@@ -39,6 +38,10 @@ Be specific and reference the relevant lines."""
 
 class LLMError(Exception):
     """Raised when the LLM could not produce a response."""
+
+
+class LLMAuthError(LLMError):
+    """Raised when the API key is missing or invalid. Retrying won't help."""
 
 
 class LLMClient:
@@ -117,7 +120,7 @@ class LLMClient:
                 time.sleep(delay)
                 continue
             except openai.AuthenticationError as e:
-                raise LLMError("Authentication failed. Check OPENAI_API_KEY.") from e
+                raise LLMAuthError("Authentication failed. Check OPENAI_API_KEY.") from e
             except openai.APIError as e:
                 raise LLMError(f"OpenAI API error: {e}") from e
 
@@ -132,7 +135,7 @@ class LLMClient:
             f"Failed after {self.max_retries + 1} attempts: {last_error}"
         ) from last_error
 
-    def review_diff(self, file_path, diff, commit_message=None):
+    def review_diff(self, file_path, diff, commit_message=None, context=None):
         """
         Build a review prompt for a code diff and return the review text.
 
@@ -140,15 +143,20 @@ class LLMClient:
             file_path: Path of the changed file.
             diff: Unified diff content.
             commit_message: Optional commit message to give the model context.
+            context: Optional extra context (file history, surrounding code, ...).
         """
         if not diff or not diff.strip():
             raise ValueError("diff must be a non-empty string")
         if len(diff) > self.max_diff_chars:
             logger.warning("Diff for %s truncated to %d chars", file_path, self.max_diff_chars)
             diff = diff[: self.max_diff_chars] + "\n... [diff truncated]"
-        context = f"Commit message: {commit_message}\n" if commit_message else ""
+        context_block = f"Commit message: {commit_message}\n" if commit_message else ""
+        if context and context.strip():
+            context_block += f"\nContext:\n{context.strip()}\n"
+        if context_block:
+            context_block += "\n"
         prompt = REVIEW_PROMPT_TEMPLATE.format(
-            file_path=file_path, context=context, diff=diff
+            file_path=file_path, context=context_block, diff=diff
         )
         return self.complete(prompt)
 

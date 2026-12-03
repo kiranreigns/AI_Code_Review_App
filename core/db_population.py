@@ -1,16 +1,18 @@
 from core.scanner import RepositoryScanner
 from db.database import get_session, init_db
 from db.models import CodeFile, Commit
+from core.storage import store_file_commits
 from git_extractor import GitHistoryExtractor
 
 
-def populate_database(repo_path, session):
+def populate_database(repo_path, session, max_commits=50):
   """
     Populate the database with code files and commits from a repository.
 
     Args:
         repo_path: Path to the repository
         session: SQLAlchemy database session
+        max_commits: How many recent commits to extract
   """
   scanner = RepositoryScanner()
   git_extractor = GitHistoryExtractor()
@@ -37,7 +39,7 @@ def populate_database(repo_path, session):
 
   # store commits
   print("extracting commit history")
-  commits = git_extractor.extract_commits(repo_path)
+  commits = git_extractor.extract_commits(repo_path, max_commits=max_commits)
   for commit in commits:
     existing_commit = session.query(Commit).filter_by(hash=commit.hash).first()
     if not existing_commit:
@@ -48,6 +50,11 @@ def populate_database(repo_path, session):
         date=commit.date
       ))
   session.commit()
+
+  # store per-file diffs
+  stats = store_file_commits(git_extractor.file_changes, session)
+  print(f"Stored {stats['added']} file diffs "
+        f"({stats['existing']} already stored, {stats['skipped']} skipped).")
 
 
 if __name__ == "__main__":

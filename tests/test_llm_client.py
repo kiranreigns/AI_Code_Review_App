@@ -131,3 +131,17 @@ def test_explicit_model_wins(monkeypatch):
 def test_invalid_config_rejected(kwargs):
     with pytest.raises(ValueError):
         make_llm([], **kwargs)
+
+
+def test_review_diff_includes_context_block():
+    llm, sdk = make_llm([make_response()])
+    llm.review_diff("a.py", "+x", context="History: foo")
+    prompt = sdk.chat.completions.create.call_args.kwargs["messages"][0]["content"]
+    assert "Context:\nHistory: foo" in prompt
+
+
+def test_review_diff_without_context_has_no_context_block():
+    llm, sdk = make_llm([make_response()])
+    llm.review_diff("a.py", "+x")
+    prompt = sdk.chat.completions.create.call_args.kwargs["messages"][0]["content"]
+    assert "Context:" not in prompt and "File: a.py\nDiff:" in prompt
