@@ -47,3 +47,30 @@ class Review(Base):
   review_text = Column(Text, nullable=False)
   created_at = Column(DateTime, default=datetime.now)
   file_commit = relationship('FileCommit')
+
+
+class Changeset(Base):
+  """A set of file diffs submitted through the API for review."""
+  __tablename__ = 'changesets'
+  id = Column(Integer, primary_key=True)
+  commit_message = Column(Text)
+  # pending -> running -> completed | partial | failed
+  status = Column(String, nullable=False, default='pending', index=True)
+  error = Column(Text)  # set when the whole run failed or was interrupted
+  created_at = Column(DateTime, default=datetime.now)
+  completed_at = Column(DateTime)
+  files = relationship('ChangesetFile', back_populates='changeset',
+                       cascade='all, delete-orphan', order_by='ChangesetFile.id')
+
+
+class ChangesetFile(Base):
+  __tablename__ = 'changeset_files'
+  id = Column(Integer, primary_key=True)
+  changeset_id = Column(Integer, ForeignKey('changesets.id'), nullable=False, index=True)
+  path = Column(String, nullable=False)
+  diff_text = Column(Text, nullable=False)
+  # pending -> completed | failed | skipped
+  status = Column(String, nullable=False, default='pending')
+  review_text = Column(Text)
+  error = Column(Text)  # failure or skip reason
+  changeset = relationship('Changeset', back_populates='files')
