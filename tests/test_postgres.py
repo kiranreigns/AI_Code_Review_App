@@ -30,7 +30,7 @@ from core.job_queue import claim_next, enqueue
 from core.worker import Worker
 from db import migrate
 from db.migrate import current_revision, head_revision, upgrade
-from db.models import Base, Changeset, ChangesetFile
+from db.models import Base, Changeset, ChangesetFile, GitHubInstallation, WebhookEvent
 from services.github_client import GitHubClient
 from services.review_schema import Finding, ReviewResult
 
@@ -187,3 +187,36 @@ def test_a_webhook_delivery_is_reviewed_and_its_changeset_can_be_deleted(sf):
         assert c.delete(f"/changesets/{cs_id}").status_code == 204
         event = c.get("/webhooks/github/events").json()[0]
         assert event["changeset_id"] is None  # history kept, link removed
+
+
+def test_an_app_installation_is_recorded_and_its_pull_request_queued(sf):
+    """Savepoints, BIGINT ids and the installation foreign keys, on Postgres."""
+    app = create_app(sf, lambda: LLM(), embedded_worker=False, github_webhook_secret=SECRET)
+
+    def send(c, event, payload, delivery):
+        body = json.dumps(payload).encode()
+        return c.post("/webhooks/github", content=body, headers={
+            "content-type": "application/json", "x-github-event": event, "x-github-delivery": delivery,
+            "x-hub-signature-256": "sha256=" + hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest(),
+        })
+
+    big_id = 9_000_000_000  # larger than a 32-bit integer
+    install = {"action": "created", "installation": {"id": big_id, "account": {"login": "octo", "type": "User"}},
+               "repositories": [{"id": big_id + 1, "full_name": "octo/app", "private": True}]}
+    pr = {"action": "opened", "number": 3, "installation": {"id": big_id},
+          "pull_request": {"number": 3, "title": "Fix", "draft": False, "head": {"sha": "c" * 40}},
+          "repository": {"full_name": "octo/app", "id": big_id + 1}, "sender": {"login": "octocat"}}
+    with TestClient(app) as c:
+        for _ in range(2):  # the second one finds the rows already there
+            assert send(c, "installation", install, "72d3162e-cc78-11e3-81ab-4c9367dc0001").status_code == 200
+        r = send(c, "pull_request", pr, "72d3162e-cc78-11e3-81ab-4c9367dc0002")
+        assert r.status_code == 202, r.text
+        assert send(c, "installation", dict(install, action="deleted"), "72d3162e-cc78-11e3-81ab-4c9367dc0003").status_code == 200
+
+    s = sf()
+    installation = s.query(GitHubInstallation).one()
+    assert (installation.installation_id, installation.status) == (big_id, "deleted")
+    assert [(r.github_id, r.removed_at is not None) for r in installation.repositories] == [(big_id + 1, True)]
+    assert s.query(WebhookEvent).one().installation_id == installation.id
+    assert s.query(Changeset).one().api_key_id is None
+    s.close()

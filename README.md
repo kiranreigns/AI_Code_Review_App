@@ -16,7 +16,7 @@ Reviews code changes with an OpenAI model. It can work from a git repository (sc
 - **HTTP API**: submit a set of file diffs, get a `202` straight away, and fetch the reviews when they are ready.
 - **API keys**: every API route needs a key. Each key sees only its own changesets.
 - **Durable job queue**: submitted reviews run in separate worker processes. Queued work survives restarts, and a job whose worker crashes is picked up by another worker.
-- **GitHub webhooks**: opening or pushing to a pull request queues a review of its changed files automatically.
+- **GitHub App**: install the App on an account, and opening or pushing to a pull request queues a review of its changed files automatically. A webhook on a single repository with a personal token works too.
 
 ## Requirements
 
@@ -45,10 +45,13 @@ EMBEDDED_WORKER=false                # true runs a worker inside the API process
 MAX_REQUEST_BYTES=2097152            # requests declaring a larger body get 413 (default 2 MiB)
 SCAN_ROOTS=/home/me/repos            # directories POST /scan may scan (absolute, separated like PATH). Unset disables it
 
-# GitHub webhooks (see "GitHub webhooks" below). Unset GITHUB_WEBHOOK_SECRET disables the endpoint
+# GitHub (see "GitHub" below). Unset GITHUB_WEBHOOK_SECRET disables the webhook endpoint
 GITHUB_WEBHOOK_SECRET=...            # the secret entered in GitHub, at least 16 characters
-WEBHOOK_API_KEY_ID=1                 # id of the API key that owns webhook reviews (from api-key list)
-GITHUB_TOKEN=github_pat_...          # used by workers to download pull request files
+GITHUB_APP_ID=123456                 # the GitHub App's id. Needed by workers only
+GITHUB_APP_PRIVATE_KEY_PATH=/secrets/app.pem   # the App's private key file. Needed by workers only
+# GITHUB_APP_PRIVATE_KEY="-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----\n"   # or the key itself
+WEBHOOK_API_KEY_ID=1                 # optional with an App: default API key that can read webhook reviews
+GITHUB_TOKEN=github_pat_...          # only for a webhook on a single repository (no App)
 GITHUB_ALLOWED_REPOS=me/repo,acme/*  # optional allow list. Unset accepts any repository
 GITHUB_API_URL=https://api.github.com  # change only for GitHub Enterprise
 ```
@@ -239,15 +242,47 @@ curl -X POST http://127.0.0.1:8000/scan -H "X-API-Key: cra_..." -H "content-type
 
 Because the caller supplies a path on the **server's** filesystem, the endpoint is off unless you set `SCAN_ROOTS`, and it only scans directories inside those roots. Paths are resolved first, so `..` and symlinks can't escape a root. A path outside the roots gets `403` whether or not it exists, so the endpoint can't be used to explore the filesystem. A missing directory gets `404`, a file instead of a directory gets `400`, and any unexpected failure gets a generic `500` with the details in the server log only. Roots must be absolute paths, and the app refuses to start if one isn't.
 
-### GitHub webhooks
+### GitHub
 
 Pull requests can be reviewed automatically: GitHub calls the API when a pull request is opened, reopened, marked ready for review, or gets new commits, and a worker downloads the changed files and reviews them like any other changeset.
 
-**Set up**
+There are two ways to connect GitHub. Use the **GitHub App** unless you only ever need one repository.
 
-1. Create an API key to own the webhook reviews (`python main.py api-key create github`), find its id with `api-key list`, and set `WEBHOOK_API_KEY_ID`. Use that key to read the reviews.
-2. Pick a random secret (for example `python -c "import secrets; print(secrets.token_hex(32))"`) and set `GITHUB_WEBHOOK_SECRET`.
-3. Create a GitHub token that can read the repositories' contents and pull requests (a fine-grained token with read-only "Contents" and "Pull requests"), and set `GITHUB_TOKEN` where the **workers** run.
+#### Option 1: a GitHub App (recommended)
+
+One App can be installed on any number of accounts and repositories. It needs no personal token: the workers sign in as the App and get a separate, short-lived token for each account that installed it.
+
+1. On GitHub go to **Settings → Developer settings → GitHub Apps → New GitHub App** and fill in:
+   - **Webhook URL**: `https://your-server/webhooks/github`
+   - **Webhook secret**: a random value, for example from `python -c "import secrets; print(secrets.token_hex(32))"`
+   - **Repository permissions**: *Contents* read-only, *Pull requests* read-only. *Metadata* read-only is added automatically.
+   - **Subscribe to events**: *Pull request*
+   - Leave "Request user authorization (OAuth) during installation" off.
+2. After creating it, note the **App ID** and click **Generate a private key**. A `.pem` file is downloaded.
+3. Configure the server:
+   - API: `GITHUB_WEBHOOK_SECRET` (the same secret).
+   - Workers: `GITHUB_APP_ID`, and `GITHUB_APP_PRIVATE_KEY_PATH` pointing at the `.pem` file (or `GITHUB_APP_PRIVATE_KEY` with the key's text, where `\n` may be written literally).
+4. Check the credentials: `python main.py github check` prints the App's name if GitHub accepts them.
+5. Click **Install App** and choose the account and repositories. Open a pull request there and it is reviewed.
+
+The private key is only needed where workers run. The API only verifies signatures, so it never holds the key.
+
+**Reading an installation's reviews.** The reviews run as soon as the App is installed. To read them through the API, link the installation to an API key:
+
+```bash
+python main.py github installations          # lists installations: id, account, status, repositories, linked key
+python main.py github link 12345678 2        # installation 12345678's reviews can be read with API key 2
+```
+
+Linking also hands over that installation's earlier reviews that no key owned. An installation without a linked key uses the key in `WEBHOOK_API_KEY_ID`, if that is set. With neither, the reviews are still made and stored, and become readable once you link a key.
+
+The app keeps track of installations and their repositories from GitHub's `installation` and `installation_repositories` deliveries (GitHub sends these to every App automatically). If one is missed, the next pull request from that installation records it.
+
+#### Option 2: a webhook on one repository
+
+1. Create an API key to own the reviews (`python main.py api-key create github`), find its id with `api-key list`, and set `WEBHOOK_API_KEY_ID`. Use that key to read the reviews.
+2. Pick a random secret and set `GITHUB_WEBHOOK_SECRET`.
+3. Create a GitHub token that can read the repository's contents and pull requests (a fine-grained token with read-only "Contents" and "Pull requests"), and set `GITHUB_TOKEN` where the **workers** run.
 4. In the repository on GitHub, go to **Settings → Webhooks → Add webhook**:
    - Payload URL: `https://your-server/webhooks/github`
    - Content type: `application/json`
@@ -255,7 +290,7 @@ Pull requests can be reviewed automatically: GitHub calls the API when a pull re
    - Events: "Let me select individual events" → **Pull requests**
 5. GitHub sends a `ping` straight away. The **Recent Deliveries** tab should show `200` with `{"status": "pong"}`.
 
-For local testing, expose the API with a tunnel such as `ngrok http 8000` or `smee.io` and use its URL as the payload URL.
+For local testing with either option, expose the API with a tunnel such as `ngrok http 8000` or `smee.io` and use its URL as the webhook URL.
 
 **What happens to a delivery**
 
@@ -263,15 +298,17 @@ For local testing, expose the API with a tunnel such as `ngrok http 8000` or `sm
 | --- | --- |
 | Missing or wrong `X-Hub-Signature-256` | `401`. Checked first, on the raw body, before anything is parsed |
 | `ping` | `200 {"status": "pong"}` |
+| App installed, uninstalled, suspended, or its repositories changed | `200 {"status": "ok", "installation": "active"}` (or `suspended`, `deleted`) |
 | Other events, other actions, draft pull requests, repositories not in `GITHUB_ALLOWED_REPOS` | `200 {"status": "ignored", "reason": ...}` |
 | A delivery GitHub already sent (same `X-GitHub-Delivery`), or a commit that is already reviewed or being reviewed | `200 {"status": "duplicate", ...}` |
 | A pull request to review | `202 {"status": "queued", "event_id": ..., "changeset_id": ...}` |
 | Malformed payload or missing delivery id | `400` |
-| Webhook not configured, or the owner key is missing or revoked | `503`, so GitHub shows the delivery as failed and you can redeliver it once fixed |
+| Too many unfinished reviews for the key or the installation (`MAX_ACTIVE_PER_KEY`) | `429` |
+| Webhook not configured, or (repository webhook only) the owner key is missing or revoked | `503`, so GitHub shows the delivery as failed and you can redeliver it once fixed |
 
 Ignored and duplicate deliveries get `200` on purpose: GitHub treats other codes as failures.
 
-The webhook answers quickly and stores no files. A worker then downloads the pull request's files from the GitHub API and reviews them. Files that can't be reviewed (binary, a diff GitHub didn't include, a file over 50 KB, or beyond the 50-file or 500 KB limits) are skipped and listed in the event's `notes`. If GitHub is down or rate-limits the worker, the job is retried with backoff. If the token is missing or wrong, or the pull request is gone, the changeset fails with the reason in the event's `error`.
+The webhook answers quickly and stores no files. A worker then downloads the pull request's files from the GitHub API and reviews them. Files that can't be reviewed (binary, a diff GitHub didn't include, a file over 50 KB, or beyond the 50-file or 500 KB limits) are skipped and listed in the event's `notes`. If GitHub is down or rate-limits the worker, the job is retried with backoff. If the credentials are missing or wrong, the App was uninstalled, or the pull request is gone, the changeset fails with the reason in the event's `error`.
 
 ```bash
 curl -H "X-API-Key: cra_..." http://127.0.0.1:8000/webhooks/github/events
@@ -314,6 +351,7 @@ Event status is `received` (queued), `fetched` (files downloaded, review running
 │   ├── structured_review.py  # merges chunk reviews and ties findings to diff lines
 │   ├── changeset_validation.py  # rules for submitted file paths and diffs
 │   ├── github_pipeline.py    # downloads a pull request's files before its review
+│   ├── github_installations.py  # who installed the App, their repositories, linking to API keys
 │   ├── job_queue.py          # durable database-backed queue with leases
 │   ├── worker.py             # worker loop
 │   └── api_keys.py           # create, revoke and check API keys
@@ -330,6 +368,7 @@ Event status is `received` (queued), `fetched` (files downloaded, review running
 │   ├── review_generator.py   # shared default client
 │   ├── review_schema.py      # the JSON shape of a review, parsing and Markdown rendering
 │   ├── github_client.py      # GitHub REST client (pull request files)
+│   ├── github_app.py         # GitHub App sign-in: JWT and installation tokens
 │   └── github_webhook.py     # signature check and payload models
 ├── git_extractor.py          # GitHistoryExtractor
 ├── commit_file_linker.py     # link commits to their file changes
@@ -354,7 +393,9 @@ Event status is `received` (queued), `fetched` (files downloaded, review running
 | `changeset_files` | One submitted file: its diff, status, review (Markdown), summary or error |
 | `review_findings` | One finding of a file's review: line, severity, category, title, body, suggestion |
 | `jobs` | Queue: status, attempts, lease owner and expiry, retry time, last error |
-| `webhook_events` | One GitHub delivery: delivery id (unique), repository, pull request, commit, status, notes or error, linked changeset |
+| `webhook_events` | One GitHub delivery: delivery id (unique), repository, pull request, commit, status, notes or error, linked changeset and installation |
+| `github_installations` | One account that installed the GitHub App: GitHub's installation id, account, status, linked API key |
+| `repositories` | A repository an installation shared with the App: GitHub's id, name, when access was removed |
 
 **Stored reviews and the cache.** `input_hash` covers the model, the prompt template, the commit message, the context and the diff. If any of them changes, the stored review is treated as stale and regenerated on the next run. That includes editing the prompt, so a prompt change regenerates everything once.
 
@@ -390,7 +431,9 @@ TEST_DATABASE_URL=postgresql+psycopg2://postgres:test@localhost:55432/postgres u
 - **Import detection is a heuristic**, and a single hunk larger than the diff limit is truncated.
 - **A request body without a `Content-Length` header** (chunked upload) isn't stopped by the body limit, so put a reverse proxy with its own limit in front of a public deployment. The 50 KB per file and 500 KB total limits still apply once the body is parsed.
 - **Webhook reviews aren't posted back to GitHub.** Read them through the API. Commenting on the pull request is a possible next step.
-- **One key owns all webhook reviews**, whatever the repository.
+- **The GitHub App flow has not been run against GitHub itself.** Signing, tokens and installation events are tested with a faked GitHub. `python main.py github check` is the first real test once you create the App.
+- **Installation tokens are cached per worker process**, not shared between workers, so each worker asks GitHub for its own (one request per installation per hour).
+- **An installation's reviews are read through one linked API key.** Per-user access comes with accounts (a later step).
 - `commit_file_linker.link_commit_to_files` returns inside its loop, so it only checks the first change.
 - `review` needs `OPENAI_API_KEY` even when every review is already stored.
 - Review quality, the default 4000-character context budget and the default of 4 workers have not been tuned on real data.
