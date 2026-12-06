@@ -76,9 +76,28 @@ class ChangesetFile(Base):
   diff_text = Column(Text, nullable=False)
   # pending -> completed | failed | skipped
   status = Column(String, nullable=False, default='pending')
-  review_text = Column(Text)
+  review_text = Column(Text)  # the whole review as Markdown
+  summary = Column(Text)  # the review's summary on its own
   error = Column(Text)  # failure or skip reason
   changeset = relationship('Changeset', back_populates='files')
+  findings = relationship('ReviewFinding', back_populates='file',
+                          cascade='all, delete-orphan', order_by='ReviewFinding.id')
+
+
+class ReviewFinding(Base):
+  """One issue a review found in a submitted file, tied to a line where possible."""
+  __tablename__ = 'review_findings'
+  id = Column(Integer, primary_key=True)
+  changeset_file_id = Column(Integer, ForeignKey('changeset_files.id'), nullable=False, index=True)
+  # Line numbers in the new version of the file. Null line = about the file as a whole.
+  line = Column(Integer)
+  end_line = Column(Integer)  # last line of a multi-line range
+  severity = Column(String, nullable=False)  # critical | major | minor | nit
+  category = Column(String, nullable=False)
+  title = Column(String, nullable=False)
+  body = Column(Text, nullable=False, default='')
+  suggestion = Column(Text)  # replacement code for line..end_line
+  file = relationship('ChangesetFile', back_populates='findings')
 
 
 class ApiKey(Base):

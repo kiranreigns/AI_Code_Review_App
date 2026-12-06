@@ -12,6 +12,7 @@ Reviews code changes with an OpenAI model. It can work from a git repository (sc
 - **Context for reviews**: for each changed file it gathers file info, recent history, related files (imports, importers, files changed together), an outline of the APIs it imports, and surrounding code the diff doesn't already show. The context is cut to a size budget.
 - **Review engine**: reviews a commit file by file. Large diffs are split between hunks, model calls run in parallel, and reviews are stored. Repeating a review of unchanged input makes no API call.
 - **Error handling**: the LLM client retries rate limits, connection errors and server errors with exponential backoff. The engine keeps going when one file fails, stops after repeated failures, and stops on an authentication error while keeping finished reviews.
+- **Structured findings**: each review is a summary plus a list of findings with a line number, severity, category and, where possible, replacement code. Line numbers are checked against the diff.
 - **HTTP API**: submit a set of file diffs, get a `202` straight away, and fetch the reviews when they are ready.
 - **API keys**: every API route needs a key. Each key sees only its own changesets.
 - **Durable job queue**: submitted reviews run in separate worker processes. Queued work survives restarts, and a job whose worker crashes is picked up by another worker.
@@ -173,6 +174,35 @@ curl -H "X-API-Key: cra_..." http://127.0.0.1:8000/changesets/1
 
 Each entry in `files` is the diff for **one** file.
 
+**What a review looks like.** Each reviewed file in `GET /changesets/{id}` has:
+
+```json
+{
+  "path": "src/pager.py",
+  "status": "completed",
+  "summary": "Fixes the last-page count. One edge case is still wrong.",
+  "findings": [
+    {
+      "line": 42,
+      "end_line": null,
+      "severity": "major",
+      "category": "bug",
+      "title": "An empty result divides by zero",
+      "body": "`pages = total / per_page` fails when `per_page` is 0 ...",
+      "suggestion": "pages = total // per_page if per_page else 0"
+    }
+  ],
+  "review": "## Summary\n\n... the same review as Markdown ..."
+}
+```
+
+- `line` and `end_line` are line numbers in the **new** version of the file. They always point at a line that is in the diff (added or unchanged context), never at a removed line.
+- If the model names a line just outside the diff (up to 3 lines off), the finding moves to the nearest line in the diff. Further off, `line` is `null`: the finding is kept as a note about the whole file, and its `suggestion` is dropped.
+- A range (`end_line`) always stays inside one hunk. A range that doesn't is reduced to its first line and loses its `suggestion`.
+- `severity` is `critical`, `major`, `minor` or `nit`. `category` is `bug`, `security`, `performance`, `maintainability`, `style` or `testing`.
+- `suggestion` is replacement code for `line`..`end_line`, or `null`.
+- `findings` is `[]` when nothing was found. If the model's reply couldn't be read as JSON even after one more try, the review is kept as plain text in `review`, with no findings and no `summary`.
+
 **Validation.** Anything that breaks these rules is refused with `422` before anything is stored. The error says which field and why, and never repeats what you sent.
 
 | Field | Rule |
@@ -281,6 +311,7 @@ Event status is `received` (queued), `fetched` (files downloaded, review running
 │   ├── review_engine.py      # batching, parallel workers, cost cap, failure guards
 │   ├── review_store.py       # stored reviews keyed by an input hash
 │   ├── changeset_review.py   # reviews one API changeset (run by workers)
+│   ├── structured_review.py  # merges chunk reviews and ties findings to diff lines
 │   ├── changeset_validation.py  # rules for submitted file paths and diffs
 │   ├── github_pipeline.py    # downloads a pull request's files before its review
 │   ├── job_queue.py          # durable database-backed queue with leases
@@ -297,6 +328,7 @@ Event status is `received` (queued), `fetched` (files downloaded, review running
 │   ├── openai_setup.py       # builds the OpenAI client from the environment
 │   ├── llm_client.py         # LLMClient: prompt, retries, backoff, error types
 │   ├── review_generator.py   # shared default client
+│   ├── review_schema.py      # the JSON shape of a review, parsing and Markdown rendering
 │   ├── github_client.py      # GitHub REST client (pull request files)
 │   └── github_webhook.py     # signature check and payload models
 ├── git_extractor.py          # GitHistoryExtractor
@@ -319,7 +351,8 @@ Event status is `received` (queued), `fetched` (files downloaded, review running
 | `reviews` | Latest review for a file change, with the `input_hash` that produced it |
 | `api_keys` | Key hash, name, prefix, last-used and revoked times. Never the key itself |
 | `changesets` | Submitted changesets: status, title, author, commit message, owning key |
-| `changeset_files` | One submitted file: its diff, status, review text or error |
+| `changeset_files` | One submitted file: its diff, status, review (Markdown), summary or error |
+| `review_findings` | One finding of a file's review: line, severity, category, title, body, suggestion |
 | `jobs` | Queue: status, attempts, lease owner and expiry, retry time, last error |
 | `webhook_events` | One GitHub delivery: delivery id (unique), repository, pull request, commit, status, notes or error, linked changeset |
 
@@ -345,6 +378,8 @@ TEST_DATABASE_URL=postgresql+psycopg2://postgres:test@localhost:55432/postgres u
 
 ## Known limitations
 
+- **Structured reviews are checked against a real model on one small diff only.** It returned valid JSON with correct line numbers. Everything else (the fallbacks, the line checks) is tested with faked replies, and how often a real model names the right line on large diffs is not measured.
+- **Command-line reviews store Markdown only.** They use the same structured prompt, but the findings are kept as rendered text in `reviews`, not as rows. Stored CLI reviews are regenerated once, because the prompt changed.
 - **Migrations adopt old databases only approximately.** The baseline migration creates missing tables and repairs one known older shape, but it doesn't compare the columns of tables that already exist. A database that drifted in some other way needs a manual fix.
 - **Run `db upgrade` once per deploy.** Migrations don't take a lock, so two processes upgrading the same Postgres database at once can collide. SQLite can't roll back a half-finished schema change, so back up the file before upgrading anything that matters.
 - **One database for all repositories.** File paths from different repositories can collide.

@@ -40,7 +40,7 @@ def seed_commit(session, hash_, day, paths, diff=DIFF):
 
 
 def make_llm(effect=None):
-    llm = mock.Mock(model="m", max_diff_chars=20000)
+    llm = mock.Mock(spec=["review_diff", "model", "max_diff_chars"], model="m", max_diff_chars=20000)
     llm.review_diff.side_effect = effect or (lambda path, diff, **kw: f"review of {path}")
     return llm
 

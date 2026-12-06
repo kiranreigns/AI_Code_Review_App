@@ -28,7 +28,7 @@ def _owned(db: Session, changeset_id: int, key: ApiKey) -> Changeset:
     """The caller's changeset, or 404. Other keys' changesets look like they don't exist."""
     changeset = (
         db.query(Changeset)
-        .options(selectinload(Changeset.files))
+        .options(selectinload(Changeset.files).selectinload(ChangesetFile.findings))
         .filter(Changeset.id == changeset_id, Changeset.api_key_id == key.id)
         .populate_existing()
         .one_or_none()

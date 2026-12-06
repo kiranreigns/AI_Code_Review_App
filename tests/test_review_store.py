@@ -36,7 +36,7 @@ def seed(session, paths=("a.py",), message="fix", diff=DIFF):
 
 
 def make_llm(model="m1", max_diff_chars=20000, side_effect=None):
-    llm = mock.Mock(model=model, max_diff_chars=max_diff_chars)
+    llm = mock.Mock(spec=["review_diff", "model", "max_diff_chars"], model=model, max_diff_chars=max_diff_chars)
     llm.review_diff.side_effect = side_effect or (lambda path, diff, **kw: f"review of {path}")
     return llm
 
