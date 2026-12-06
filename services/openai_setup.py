@@ -20,7 +20,7 @@ def test_setup():
   """Test the OpenAI client setup"""
   client = setup_openai_client()
   if client.api_key:
-      print(f"OpenAI client set up successfully")
+      print("OpenAI client set up successfully")
   else:
       print("Failed to set up OpenAI client. Check your API key.")
 

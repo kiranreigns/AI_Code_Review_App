@@ -39,7 +39,7 @@ def test_modified_file_with_two_hunks():
 def test_line_numbers():
     (f,) = parse_diff(MODIFIED)
     lines = f.hunks[0].lines
-    assert [l.type for l in lines] == [CONTEXT, REMOVE, ADD, ADD, CONTEXT, CONTEXT]
+    assert [ln.type for ln in lines] == [CONTEXT, REMOVE, ADD, ADD, CONTEXT, CONTEXT]
     assert (lines[0].old_lineno, lines[0].new_lineno) == (1, 1)
     assert (lines[1].old_lineno, lines[1].new_lineno) == (2, None)
     assert (lines[2].old_lineno, lines[2].new_lineno) == (None, 2)
@@ -102,7 +102,7 @@ def test_multiple_files():
 def test_no_newline_marker_ignored():
     text = "@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+b\n\\ No newline at end of file\n"
     (f,) = parse_diff(text)
-    assert [l.content for l in f.hunks[0].lines] == ["a", "b"]
+    assert [ln.content for ln in f.hunks[0].lines] == ["a", "b"]
 
 
 def test_removed_line_that_looks_like_header():

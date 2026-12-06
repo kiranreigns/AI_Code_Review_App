@@ -1,0 +1,185 @@
+"""Checks that only mean something on a real Postgres server.
+
+The rest of the suite runs on SQLite, which doesn't enforce foreign keys and
+serialises writers. These tests cover what differs: migrations on Postgres,
+foreign keys on delete, and workers claiming jobs at the same time.
+
+They run when TEST_DATABASE_URL points at a Postgres database (CI sets it).
+The database is wiped before every test, so never point it at real data.
+"""
+
+import hashlib
+import hmac
+import json
+import os
+import threading
+
+import httpx
+import pytest
+from alembic import command
+from alembic.autogenerate import compare_metadata
+from alembic.runtime.migration import MigrationContext
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.orm import sessionmaker
+
+from api.main import create_app
+from core.api_keys import create_api_key
+from core.github_pipeline import GitHubPreparer
+from core.job_queue import claim_next, enqueue
+from core.worker import Worker
+from db import migrate
+from db.migrate import current_revision, head_revision, upgrade
+from db.models import Base, Changeset, ChangesetFile
+from services.github_client import GitHubClient
+
+URL = os.getenv("TEST_DATABASE_URL", "")
+
+pytestmark = pytest.mark.skipif(
+    not URL.startswith("postgresql"), reason="set TEST_DATABASE_URL to a Postgres database to run these"
+)
+
+DIFF = "@@ -1,2 +1,3 @@\n a\n+b\n c\n"
+SECRET = "postgres-test-secret-0123456789"
+
+
+class LLM:
+    def review_diff(self, file_path, diff, commit_message=None, context=None):
+        return f"review of {file_path}"
+
+
+@pytest.fixture
+def engine():
+    engine = create_engine(URL)
+    with engine.begin() as conn:
+        conn.execute(text("DROP SCHEMA public CASCADE"))
+        conn.execute(text("CREATE SCHEMA public"))
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def sf(engine):
+    upgrade(engine)
+    return sessionmaker(bind=engine, autoflush=False)
+
+
+def new_key(sf, name="test"):
+    s = sf()
+    row, key = create_api_key(s, name)
+    key_id = row.id
+    s.close()
+    return key_id, key
+
+
+# --- migrations -----------------------------------------------------------------
+
+def test_migrations_build_the_schema_the_models_describe(engine):
+    upgrade(engine)
+    assert current_revision(engine) == head_revision()
+    with engine.connect() as conn:
+        diff = compare_metadata(MigrationContext.configure(conn, opts={"compare_type": True}), Base.metadata)
+    assert diff == []
+
+
+def test_migrations_downgrade_and_upgrade_again(engine):
+    upgrade(engine)
+    config = migrate._config()
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "base")
+    assert set(inspect(engine).get_table_names()) == {"alembic_version"}
+    upgrade(engine)
+    assert current_revision(engine) == head_revision()
+
+
+# --- the queue ------------------------------------------------------------------
+
+def test_concurrent_workers_never_claim_the_same_job(sf):
+    setup = sf()
+    expected = set()
+    for _ in range(40):
+        cs = Changeset(status="pending", files=[ChangesetFile(path="a.py", diff_text=DIFF)])
+        setup.add(cs)
+        setup.flush()
+        job = enqueue(setup, cs.id)
+        setup.flush()
+        expected.add(job.id)
+    setup.commit()
+    setup.close()
+
+    claimed, errors, lock = [], [], threading.Lock()
+
+    def work(name):
+        session = sf()
+        try:
+            while (job := claim_next(session, name)) is not None:
+                with lock:
+                    claimed.append(job.id)
+        except Exception as exc:  # surfaced below; a thread can't fail the test itself
+            errors.append(exc)
+        finally:
+            session.close()
+
+    threads = [threading.Thread(target=work, args=(f"w{i}",)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+
+    assert errors == []
+    assert sorted(claimed) == sorted(expected)  # every job once, none twice
+
+
+# --- the API end to end -------------------------------------------------------------
+
+def test_submit_review_and_delete_a_changeset(sf):
+    _, key = new_key(sf)
+    app = create_app(sf, lambda: LLM(), embedded_worker=False)
+    with TestClient(app, headers={"X-API-Key": key}) as c:
+        r = c.post("/changesets", json={"title": "t", "files": [{"path": "a.py", "diff": DIFF}]})
+        assert r.status_code == 202
+        cs_id = r.json()["id"]
+        assert Worker(sf, lambda: LLM()).drain() == 1
+        body = c.get(f"/changesets/{cs_id}").json()
+        assert body["status"] == "completed"
+        assert body["files"][0]["review"] == "review of a.py"
+        # Postgres enforces the foreign keys from jobs and files, which SQLite doesn't.
+        assert c.delete(f"/changesets/{cs_id}").status_code == 204
+        assert c.get(f"/changesets/{cs_id}").status_code == 404
+
+
+def test_a_webhook_delivery_is_reviewed_and_its_changeset_can_be_deleted(sf):
+    owner_id, key = new_key(sf, "github-webhook")
+    app = create_app(sf, lambda: LLM(), embedded_worker=False,
+                     github_webhook_secret=SECRET, webhook_key_id=owner_id)
+    payload = {
+        "action": "opened", "number": 3,
+        "pull_request": {"number": 3, "title": "Fix", "draft": False, "head": {"sha": "b" * 40}},
+        "repository": {"full_name": "octo/app"}, "sender": {"login": "octocat"},
+    }
+    body = json.dumps(payload).encode()
+    headers = {
+        "content-type": "application/json",
+        "x-github-event": "pull_request",
+        "x-github-delivery": "72d3162e-cc78-11e3-81ab-4c9367dc0958",
+        "x-hub-signature-256": "sha256=" + hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest(),
+    }
+    github = GitHubClient("token", base_url="https://api.test", transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json=[{"filename": "a.py", "patch": DIFF.rstrip("\n")}])
+    ))
+
+    with TestClient(app, headers={"X-API-Key": key}) as c:
+        r = c.post("/webhooks/github", content=body, headers=headers)
+        assert r.status_code == 202, r.text
+        cs_id = r.json()["changeset_id"]
+        again = c.post("/webhooks/github", content=body, headers=headers)
+        assert again.json()["status"] == "duplicate"
+
+        Worker(sf, lambda: LLM(), prepare=GitHubPreparer(github)).drain()
+        assert c.get(f"/changesets/{cs_id}").json()["status"] == "completed"
+        assert c.get("/webhooks/github/events").json()[0]["status"] == "fetched"
+
+        assert c.delete(f"/changesets/{cs_id}").status_code == 204
+        event = c.get("/webhooks/github/events").json()[0]
+        assert event["changeset_id"] is None  # history kept, link removed

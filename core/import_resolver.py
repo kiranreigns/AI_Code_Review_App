@@ -9,7 +9,7 @@ a full module resolver.
 import ast
 import posixpath
 import re
-from typing import Iterable, Optional
+from typing import Optional
 
 JS_IMPORT_PATTERNS = [
     re.compile(r"""import\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]"""),
