@@ -11,15 +11,21 @@ import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
-from api.routes import changesets, scan
+from api.routes import changesets, scan, webhooks
+from core.github_pipeline import build_preparer_from_env
 from core.worker import Worker
+from services.github_webhook import MIN_SECRET_CHARS, parse_allowed_repos
 from db.migrate import require_current
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_ACTIVE_PER_KEY = 10
+DEFAULT_MAX_REQUEST_BYTES = 2 * 1024 * 1024
 
 
 def _default_llm_factory():
@@ -58,6 +64,11 @@ def create_app(
     verify_schema=False,
     scan_roots=None,
     scan_function=None,
+    max_request_bytes=None,
+    github_webhook_secret=None,
+    webhook_key_id=None,
+    github_allowed_repos=None,
+    github_preparer=None,
 ) -> FastAPI:
     """
     Build the app.
@@ -79,6 +90,16 @@ def create_app(
             the endpoint is disabled.
         scan_function: Callable taking a directory and returning the number of files
             processed. Defaults to the repository scanner.
+        max_request_bytes: Requests declaring a larger body are refused with 413 before
+            the body is read. Defaults to $MAX_REQUEST_BYTES, then 2 MiB.
+        github_webhook_secret: Shared secret for POST /webhooks/github. Defaults to
+            $GITHUB_WEBHOOK_SECRET. Without one the webhook refuses every delivery.
+        webhook_key_id: Id of the API key that owns webhook-created changesets.
+            Defaults to $WEBHOOK_API_KEY_ID.
+        github_allowed_repos: Repositories ("owner/repo" or "owner/*") whose pull
+            requests are reviewed. Defaults to $GITHUB_ALLOWED_REPOS. Empty means all.
+        github_preparer: Downloads a webhook changeset's files for the embedded
+            worker. Defaults to one built from $GITHUB_TOKEN.
     """
     if session_factory is None:
         from db.database import SessionLocal
@@ -87,6 +108,21 @@ def create_app(
         embedded_worker = _env_flag("EMBEDDED_WORKER")
     if max_active_per_key is None:
         max_active_per_key = int(os.getenv("MAX_ACTIVE_PER_KEY", DEFAULT_MAX_ACTIVE_PER_KEY))
+    if max_request_bytes is None:
+        max_request_bytes = int(os.getenv("MAX_REQUEST_BYTES", DEFAULT_MAX_REQUEST_BYTES))
+    if github_webhook_secret is None:
+        github_webhook_secret = os.getenv("GITHUB_WEBHOOK_SECRET", "")
+    if github_webhook_secret and len(github_webhook_secret) < MIN_SECRET_CHARS:
+        raise ValueError(f"GITHUB_WEBHOOK_SECRET must be at least {MIN_SECRET_CHARS} characters")
+    if webhook_key_id is None and os.getenv("WEBHOOK_API_KEY_ID", "").strip():
+        try:
+            webhook_key_id = int(os.getenv("WEBHOOK_API_KEY_ID"))
+        except ValueError:
+            raise ValueError("WEBHOOK_API_KEY_ID must be the numeric id shown by 'api-key list'")
+    if github_allowed_repos is None:
+        github_allowed_repos = parse_allowed_repos(os.getenv("GITHUB_ALLOWED_REPOS", ""))
+    else:
+        github_allowed_repos = parse_allowed_repos(",".join(github_allowed_repos))
     llm_factory = llm_factory or _default_llm_factory
 
     @asynccontextmanager
@@ -95,7 +131,10 @@ def create_app(
             require_current(session_factory.kw["bind"])
         worker = thread = None
         if embedded_worker:
-            worker = Worker(session_factory, llm_factory, poll_interval=worker_poll_interval)
+            worker = Worker(
+                session_factory, llm_factory, poll_interval=worker_poll_interval,
+                prepare=github_preparer or build_preparer_from_env(),
+            )
             thread = threading.Thread(target=worker.run_forever, name="embedded-worker", daemon=True)
             thread.start()
             logger.info("Embedded worker started")
@@ -111,8 +150,50 @@ def create_app(
         _scan_roots_from_env() if scan_roots is None else [_normalize_root(r) for r in scan_roots]
     )
     app.state.scan_function = scan_function or _default_scan_function
+    app.state.github_webhook_secret = github_webhook_secret
+    app.state.webhook_key_id = webhook_key_id
+    app.state.github_allowed_repos = github_allowed_repos
     app.include_router(changesets.router)
     app.include_router(scan.router)
+    app.include_router(webhooks.router)
+
+    @app.middleware("http")
+    async def limit_request_size(request: Request, call_next):
+        declared = request.headers.get("content-length")
+        if declared is not None:
+            try:
+                too_big = int(declared) > max_request_bytes
+            except ValueError:
+                return JSONResponse({"detail": "Invalid Content-Length header"}, status_code=400)
+            if too_big:
+                return JSONResponse(
+                    {"detail": f"Request body too large (the limit is {max_request_bytes} bytes)"},
+                    status_code=413,
+                )
+        return await call_next(request)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request: Request, exc: RequestValidationError):
+        # FastAPI's default answer includes the rejected input. For this API that can be
+        # a 50 KB diff sent straight back, or text that can't even be encoded in a
+        # response. Say where and why, never what was sent.
+        errors = [{"type": e["type"], "loc": list(e["loc"]), "msg": e["msg"]} for e in exc.errors()]
+        return JSONResponse({"detail": errors}, status_code=422)
+
+    @app.exception_handler(OperationalError)
+    async def database_unavailable(request: Request, exc: OperationalError):
+        logger.error("Database unavailable: %s", exc)
+        return JSONResponse(
+            {"detail": "The database is temporarily unavailable. Try again shortly."},
+            status_code=503,
+            headers={"Retry-After": "5"},
+        )
+
+    @app.exception_handler(SQLAlchemyError)
+    async def database_error(request: Request, exc: SQLAlchemyError):
+        # Details go to the log. The caller only learns that it was a database problem.
+        logger.exception("Database error", exc_info=exc)
+        return JSONResponse({"detail": "Database error"}, status_code=500)
 
     @app.get("/", include_in_schema=False)
     def root():

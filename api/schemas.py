@@ -3,49 +3,53 @@
 from datetime import datetime
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    EmailStr,
+    Field,
+    field_validator,
+    model_validator,
+)
 
-from core.diff_parser import parse_diff
+from core.changeset_validation import (  # noqa: F401  (re-exported for callers of api.schemas)
+    MAX_AUTHOR_CHARS,
+    MAX_COMMIT_MESSAGE_CHARS,
+    MAX_DIFF_BYTES,
+    MAX_FILES,
+    MAX_PATH_CHARS,
+    MAX_TITLE_CHARS,
+    MAX_TOTAL_DIFF_BYTES,
+    FileChangeIn,
+    _clean_text,
+    _plain_email,
+    _strip_if_text,
+    validate_file_path,
+)
 
 ChangesetStatus = Literal["pending", "running", "completed", "partial", "failed", "cancelled"]
 
-MAX_FILES = 50
-MAX_DIFF_CHARS = 200_000
-
-
-class FileChangeIn(BaseModel):
-    path: str = Field(min_length=1, max_length=500)
-    diff: str = Field(min_length=1, max_length=MAX_DIFF_CHARS)
-
-    @field_validator("path")
-    @classmethod
-    def path_not_blank(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("path must not be blank")
-        return v
-
-    @field_validator("diff")
-    @classmethod
-    def diff_not_blank(cls, v: str) -> str:
-        if not v.strip():
-            raise ValueError("diff must not be blank")
-        # Reject malformed input now rather than failing later in the background.
-        try:
-            parsed = parse_diff(v)
-        except ValueError as e:
-            raise ValueError(f"malformed diff: {e}") from e
-        if len(parsed) != 1:
-            raise ValueError(
-                "diff must contain changes for exactly one file "
-                f"(found {len(parsed)}); submit one entry per file"
-            )
-        return v
-
 
 class ChangesetCreate(BaseModel):
-    commit_message: Optional[str] = Field(default=None, max_length=10_000)
+    title: Optional[str] = Field(default=None, min_length=1, max_length=MAX_TITLE_CHARS)
+    author: Optional[EmailStr] = Field(default=None, max_length=MAX_AUTHOR_CHARS)
+    commit_message: Optional[str] = Field(default=None, max_length=MAX_COMMIT_MESSAGE_CHARS)
     files: list[FileChangeIn] = Field(min_length=1, max_length=MAX_FILES)
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def trim_title(cls, v):
+        return _strip_if_text(v)
+
+    @field_validator("author", mode="before")
+    @classmethod
+    def trim_author(cls, v):
+        return _plain_email(v)
+
+    @field_validator("title", "commit_message")
+    @classmethod
+    def text_is_clean(cls, v, info):
+        return v if v is None else _clean_text(v, info.field_name.replace("_", " "))
 
     @model_validator(mode="after")
     def paths_unique(self):
@@ -53,6 +57,15 @@ class ChangesetCreate(BaseModel):
         dupes = sorted({p for p in paths if paths.count(p) > 1})
         if dupes:
             raise ValueError(f"duplicate file paths: {', '.join(dupes)}")
+        return self
+
+    @model_validator(mode="after")
+    def total_size_is_limited(self):
+        total = sum(len(f.diff.encode("utf-8")) for f in self.files)
+        if total > MAX_TOTAL_DIFF_BYTES:
+            raise ValueError(
+                f"the diffs together are too large ({total} bytes; the limit is {MAX_TOTAL_DIFF_BYTES})"
+            )
         return self
 
 
@@ -78,6 +91,8 @@ class ChangesetOut(BaseModel):
 
     id: int
     status: str
+    title: Optional[str] = None
+    author: Optional[str] = None
     commit_message: Optional[str] = None
     error: Optional[str] = None
     created_at: Optional[datetime] = None
@@ -90,5 +105,25 @@ class ChangesetSummary(BaseModel):
 
     id: int
     status: str
+    title: Optional[str] = None
     commit_message: Optional[str] = None
     created_at: Optional[datetime] = None
+
+
+class WebhookEventOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    delivery_id: str
+    event: str
+    action: Optional[str] = None
+    repo: str
+    pr_number: Optional[int] = None
+    head_sha: Optional[str] = None
+    pr_title: Optional[str] = None
+    sender: Optional[str] = None
+    status: str
+    error: Optional[str] = None
+    notes: Optional[str] = None
+    changeset_id: Optional[int] = None
+    received_at: Optional[datetime] = None

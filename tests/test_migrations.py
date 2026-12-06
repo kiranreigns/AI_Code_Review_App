@@ -20,7 +20,7 @@ from db.models import ApiKey, Base, Changeset, ChangesetFile, CodeFile
 ROOT = Path(__file__).resolve().parent.parent
 APP_TABLES = {
     "api_keys", "changeset_files", "changesets", "code_files",
-    "commits", "file_commits", "jobs", "reviews",
+    "commits", "file_commits", "jobs", "reviews", "webhook_events",
 }
 
 
@@ -160,6 +160,40 @@ def test_the_repaired_database_matches_the_models(engine):
     with engine.connect() as conn:
         diff = compare_metadata(MigrationContext.configure(conn, opts={"compare_type": True}), Base.metadata)
     assert diff == []
+
+
+def test_title_and_author_are_added_without_touching_existing_changesets(engine):
+    upgrade(engine, "0001")
+    cols = {c["name"] for c in inspect(engine).get_columns("changesets")}
+    assert "title" not in cols and "author" not in cols
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO changesets (id, status, commit_message) VALUES (4, 'completed', 'old')"))
+
+    upgrade(engine)
+
+    cols = {c["name"] for c in inspect(engine).get_columns("changesets")}
+    assert {"title", "author"} <= cols
+    row = sessionmaker(bind=engine)().query(Changeset).one()
+    assert (row.id, row.commit_message, row.title, row.author) == (4, "old", None, None)
+    assert is_current(engine)
+
+
+def test_the_title_author_migration_can_be_undone(engine):
+    from alembic import command
+
+    upgrade(engine)
+    config = migrate._config()
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0001")
+    cols = {c["name"] for c in inspect(engine).get_columns("changesets")}
+    assert "title" not in cols and "author" not in cols and "status" in cols
+
+
+def test_the_migration_is_a_no_op_if_the_columns_already_exist(engine):
+    Base.metadata.create_all(engine)  # a database built straight from the current models
+    upgrade(engine)
+    assert is_current(engine)
 
 
 # --- schema checks -------------------------------------------------------------

@@ -53,6 +53,8 @@ class Changeset(Base):
   """A set of file diffs submitted through the API for review."""
   __tablename__ = 'changesets'
   id = Column(Integer, primary_key=True)
+  title = Column(String)
+  author = Column(String)  # email of the person who wrote the change (not the API key owner)
   commit_message = Column(Text)
   # pending -> running -> completed | partial | failed
   status = Column(String, nullable=False, default='pending', index=True)
@@ -107,3 +109,26 @@ class Job(Base):
   last_error = Column(Text)
   created_at = Column(DateTime)
   finished_at = Column(DateTime)
+
+
+class WebhookEvent(Base):
+  """A GitHub webhook delivery that asked for a review. Only extracted fields are kept, not the payload."""
+  __tablename__ = 'webhook_events'
+  id = Column(Integer, primary_key=True)
+  # GitHub's X-GitHub-Delivery id. A redelivery of the same event carries the same id.
+  delivery_id = Column(String, nullable=False, unique=True)
+  event = Column(String, nullable=False)  # e.g. pull_request
+  action = Column(String)  # e.g. opened, synchronize
+  repo = Column(String, nullable=False, index=True)  # owner/name
+  pr_number = Column(Integer)
+  head_sha = Column(String)
+  pr_title = Column(String)
+  sender = Column(String)  # GitHub login of whoever triggered the event
+  # received (queued) -> fetched (the files were downloaded) | failed. The review
+  # itself is tracked on the changeset.
+  status = Column(String, nullable=False, default='received', index=True)
+  error = Column(Text)
+  notes = Column(Text)  # for example, files that could not be reviewed
+  changeset_id = Column(Integer, ForeignKey('changesets.id'), index=True)
+  api_key_id = Column(Integer, ForeignKey('api_keys.id'), index=True)
+  received_at = Column(DateTime)
