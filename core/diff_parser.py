@@ -153,6 +153,49 @@ def parse_diff(text: str) -> list[FileDiff]:
     return files
 
 
+def number_diff(text: str) -> str:
+    """
+    Render hunks with the new-file line number in front of every line that has one:
+
+        @@ -1,2 +1,3 @@
+             1  a
+             2 +b
+               -old
+
+    Removed lines have no number. This lets a reader (or a model) name a line
+    without counting from the hunk header. Text that isn't a parseable diff, or
+    that has lines outside a hunk (a truncation marker), is returned unchanged.
+    """
+    try:
+        files = parse_diff(text)
+    except ValueError:
+        return text
+    hunks = [h for f in files for h in f.hunks]
+    meaningful = [raw for raw in text.splitlines() if not raw.startswith("\\")]  # "\ No newline..."
+    if not hunks or sum(len(h.lines) + 1 for h in hunks) != len(meaningful):
+        return text
+    prefix = {ADD: "+", REMOVE: "-", CONTEXT: " "}
+    out = []
+    for hunk in hunks:
+        out.append(hunk.to_text().split("\n", 1)[0])
+        for line in hunk.lines:
+            number = "" if line.new_lineno is None else str(line.new_lineno)
+            out.append(f"{number:>6} {prefix[line.type]}{line.content}")
+    return "\n".join(out)
+
+
+def commentable_lines(text: str) -> list[list[int]]:
+    """
+    New-file line numbers a comment can attach to, grouped by hunk: the added
+    and context lines. Raises ValueError if the text is not a parseable diff.
+    """
+    return [
+        [line.new_lineno for line in hunk.lines if line.new_lineno is not None]
+        for f in parse_diff(text)
+        for hunk in f.hunks
+    ]
+
+
 def _apply_metadata(file_diff: FileDiff, line: str) -> None:
     if line.startswith("new file mode"):
         file_diff.status = "added"

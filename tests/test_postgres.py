@@ -32,6 +32,7 @@ from db import migrate
 from db.migrate import current_revision, head_revision, upgrade
 from db.models import Base, Changeset, ChangesetFile
 from services.github_client import GitHubClient
+from services.review_schema import Finding, ReviewResult
 
 URL = os.getenv("TEST_DATABASE_URL", "")
 
@@ -44,8 +45,10 @@ SECRET = "postgres-test-secret-0123456789"
 
 
 class LLM:
-    def review_diff(self, file_path, diff, commit_message=None, context=None):
-        return f"review of {file_path}"
+    """Returns one finding, so the findings table and its foreign key are exercised."""
+
+    def review_structured(self, file_path, diff, commit_message=None, context=None):
+        return ReviewResult(summary=f"review of {file_path}", findings=[Finding(line=2, title="Check b")])
 
 
 @pytest.fixture
@@ -143,7 +146,8 @@ def test_submit_review_and_delete_a_changeset(sf):
         assert Worker(sf, lambda: LLM()).drain() == 1
         body = c.get(f"/changesets/{cs_id}").json()
         assert body["status"] == "completed"
-        assert body["files"][0]["review"] == "review of a.py"
+        assert body["files"][0]["summary"] == "review of a.py"
+        assert [(f["line"], f["title"]) for f in body["files"][0]["findings"]] == [(2, "Check b")]
         # Postgres enforces the foreign keys from jobs and files, which SQLite doesn't.
         assert c.delete(f"/changesets/{cs_id}").status_code == 204
         assert c.get(f"/changesets/{cs_id}").status_code == 404

@@ -20,7 +20,7 @@ from db.models import ApiKey, Base, Changeset, CodeFile
 ROOT = Path(__file__).resolve().parent.parent
 APP_TABLES = {
     "api_keys", "changeset_files", "changesets", "code_files",
-    "commits", "file_commits", "jobs", "reviews", "webhook_events",
+    "commits", "file_commits", "jobs", "review_findings", "reviews", "webhook_events",
 }
 
 
@@ -194,6 +194,40 @@ def test_the_migration_is_a_no_op_if_the_columns_already_exist(engine):
     Base.metadata.create_all(engine)  # a database built straight from the current models
     upgrade(engine)
     assert is_current(engine)
+
+
+def test_findings_are_added_without_touching_existing_reviews(engine):
+    upgrade(engine, "0003")
+    assert "review_findings" not in tables(engine)
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO changesets (id, status) VALUES (4, 'completed')"))
+        conn.execute(text(
+            "INSERT INTO changeset_files (id, changeset_id, path, diff_text, status, review_text) "
+            "VALUES (9, 4, 'a.py', 'd', 'completed', 'an old text review')"
+        ))
+
+    upgrade(engine)
+
+    assert "review_findings" in tables(engine)
+    assert "ix_review_findings_changeset_file_id" in index_names(engine, "review_findings")
+    session = sessionmaker(bind=engine)()
+    row = session.query(Changeset).one().files[0]
+    assert (row.review_text, row.summary, row.findings) == ("an old text review", None, [])
+    session.close()
+    assert is_current(engine)
+
+
+def test_the_findings_migration_can_be_undone(engine):
+    from alembic import command
+
+    upgrade(engine)
+    config = migrate._config()
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0003")
+    assert "review_findings" not in tables(engine)
+    cols = {c["name"] for c in inspect(engine).get_columns("changeset_files")}
+    assert "summary" not in cols and "review_text" in cols
 
 
 # --- schema checks -------------------------------------------------------------

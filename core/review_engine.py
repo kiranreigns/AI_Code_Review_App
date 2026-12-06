@@ -15,6 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from core.context_generator import ContextGenerator
 from core.diff_parser import FileDiff, parse_diff
 from core.review_store import compute_input_hash, get_cached_review, save_review
+from core.structured_review import review_chunks
 from db.models import Commit, FileCommit
 from services.llm_client import REVIEW_PROMPT_TEMPLATE, LLMAuthError, LLMClient, LLMError
 
@@ -292,13 +293,9 @@ class ReviewEngine:
 
     def _call_model(self, job: _Job) -> str:
         """Run in a worker thread. Must not touch the database."""
-        parts = []
-        for i, chunk in enumerate(job.chunks, start=1):
-            review = self.llm.review_diff(
-                job.path, chunk, commit_message=job.commit_message, context=job.context
-            )
-            parts.append(f"(Part {i}/{len(job.chunks)})\n{review}" if len(job.chunks) > 1 else review)
-        return "\n\n".join(parts)
+        return review_chunks(
+            self.llm, job.path, job.chunks, commit_message=job.commit_message, context=job.context
+        ).text
 
     def _execute(self, jobs: list[_Job]) -> Optional[LLMAuthError]:
         """Run all jobs. Returns the auth error if the run was stopped by one."""

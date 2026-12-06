@@ -29,7 +29,7 @@ def session(tmp_path, monkeypatch):
 @pytest.fixture
 def fake_llm(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "test")
-    llm = mock.Mock(max_diff_chars=20000, model="test-model")
+    llm = mock.Mock(spec=["review_diff", "model", "max_diff_chars"], max_diff_chars=20000, model="test-model")
     llm.review_diff.side_effect = lambda path, diff, commit_message=None, context=None: f"review of {path}"
     monkeypatch.setattr(cli, "LLMClient", lambda: llm)
     return llm

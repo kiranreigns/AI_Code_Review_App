@@ -69,12 +69,27 @@ class ChangesetCreate(BaseModel):
         return self
 
 
+class FindingOut(BaseModel):
+    """One issue found in a file. `line` and `end_line` are line numbers in the new version of the file."""
+    model_config = ConfigDict(from_attributes=True)
+
+    line: Optional[int] = None  # null: the finding is about the file as a whole
+    end_line: Optional[int] = None
+    severity: Literal["critical", "major", "minor", "nit"]
+    category: str
+    title: str
+    body: str
+    suggestion: Optional[str] = None  # replacement code for line..end_line
+
+
 class FileReviewOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     path: str
     status: str
-    review: Optional[str] = Field(default=None, validation_alias="review_text")
+    review: Optional[str] = Field(default=None, validation_alias="review_text")  # the whole review as Markdown
+    summary: Optional[str] = None
+    findings: list[FindingOut] = []
     error: Optional[str] = None
 
 

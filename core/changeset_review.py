@@ -5,10 +5,11 @@ from datetime import datetime
 from typing import Callable, Optional
 
 from core.diff_parser import parse_diff
-from core.review_engine import skip_reason, split_into_chunks
 from sqlalchemy import update
 
-from db.models import Changeset, ChangesetFile
+from core.review_engine import skip_reason, split_into_chunks
+from core.structured_review import review_chunks
+from db.models import Changeset, ChangesetFile, ReviewFinding
 from services.llm_client import MAX_DIFF_CHARS, LLMAuthError
 
 logger = logging.getLogger(__name__)
@@ -112,11 +113,10 @@ def _review_file(llm, changeset: Changeset, f: ChangesetFile) -> bool:
             f.status, f.error = "skipped", reason
             return False
         chunks = split_into_chunks(file_diff, MAX_DIFF_CHARS)
-        parts = []
-        for i, chunk in enumerate(chunks, start=1):
-            text = llm.review_diff(f.path, chunk, commit_message=changeset.commit_message)
-            parts.append(f"(Part {i}/{len(chunks)})\n{text}" if len(chunks) > 1 else text)
-        f.status, f.review_text, f.error = "completed", "\n\n".join(parts), None
+        result = review_chunks(llm, f.path, chunks, commit_message=changeset.commit_message)
+        # Stored in the model's order. The ids keep that order.
+        f.findings = [ReviewFinding(**finding.model_dump()) for finding in result.findings]
+        f.status, f.review_text, f.summary, f.error = "completed", result.text, result.summary or None, None
     except LLMAuthError as e:
         f.status, f.error = "failed", str(e)
         return True
