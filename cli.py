@@ -181,10 +181,17 @@ def cmd_worker(args) -> int:
     except migrate.SchemaOutOfDate as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
+    from core.github_pipeline import build_preparer_from_env
+
+    preparer = build_preparer_from_env()
+    if preparer.client is None:
+        print("Note: GITHUB_TOKEN is not set, so reviews triggered by GitHub webhooks will fail.",
+              file=sys.stderr)
     try:
         worker = Worker(
             get_session, get_default_client,
             poll_interval=args.poll_interval, lease_seconds=args.lease_seconds,
+            prepare=preparer,
         )
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)

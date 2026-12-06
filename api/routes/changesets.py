@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session, selectinload
 from api.auth import require_api_key
 from api.db_errors import transaction
 from api.deps import get_db
+from api.limits import ACTIVE, require_capacity
 from api.schemas import (
     ChangesetAccepted,
     ChangesetCreate,
@@ -16,11 +17,10 @@ from api.schemas import (
     ChangesetSummary,
 )
 from core.job_queue import enqueue, utcnow
-from db.models import ApiKey, Changeset, ChangesetFile, Job
+from db.models import ApiKey, Changeset, ChangesetFile, Job, WebhookEvent
 
 router = APIRouter(prefix="/changesets", tags=["changesets"])
 
-ACTIVE = ("pending", "running")
 RETRYABLE = ("failed", "partial")
 
 
@@ -38,22 +38,6 @@ def _owned(db: Session, changeset_id: int, key: ApiKey) -> Changeset:
     return changeset
 
 
-def _require_capacity(db: Session, request: Request, key: ApiKey) -> None:
-    """429 if the key already has too many unfinished changesets."""
-    limit = request.app.state.max_active_per_key
-    active = (
-        db.query(Changeset)
-        .filter(Changeset.api_key_id == key.id, Changeset.status.in_(ACTIVE))
-        .count()
-    )
-    if active >= limit:
-        raise HTTPException(
-            status_code=429,
-            detail=f"Too many unfinished changesets ({active}). Wait for some to finish.",
-            headers={"Retry-After": "30"},
-        )
-
-
 def _accepted(request: Request, changeset_id: int, status: str, file_count: int) -> ChangesetAccepted:
     url = str(request.url_for("get_changeset", changeset_id=changeset_id))
     return ChangesetAccepted(id=changeset_id, status=status, file_count=file_count, status_url=url)
@@ -68,7 +52,7 @@ def submit_changeset(
     key: ApiKey = Depends(require_api_key),
 ):
     """Store the changeset and queue its review. Poll the returned URL for results."""
-    _require_capacity(db, request, key)
+    require_capacity(db, request, key)
 
     with transaction(db):
         changeset = Changeset(
@@ -186,7 +170,7 @@ def retry_changeset(
     job = db.query(Job).filter(Job.changeset_id == changeset.id).one_or_none()
     if job is not None and job.status not in ("done", "failed"):
         raise HTTPException(status_code=409, detail="A worker still holds this changeset")
-    _require_capacity(db, request, key)
+    require_capacity(db, request, key)
 
     file_count = len(changeset.files)
     with transaction(db):
@@ -237,5 +221,9 @@ def delete_changeset(
         if job is not None:
             db.delete(job)
             db.flush()  # the job row references the changeset, so it goes first
+        # Keep the webhook history, but unlink it from the changeset being deleted.
+        db.query(WebhookEvent).filter(WebhookEvent.changeset_id == changeset.id).update(
+            {WebhookEvent.changeset_id: None}, synchronize_session=False
+        )
         db.delete(changeset)  # its files go with it
     return Response(status_code=204)
