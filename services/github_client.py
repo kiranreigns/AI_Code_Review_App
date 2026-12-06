@@ -29,8 +29,16 @@ class GitHubAuthError(GitHubError):
     pass
 
 
+class GitHubForbidden(GitHubAuthError):
+    """The token is valid but isn't allowed to do this (403), for example a permission the App wasn't given."""
+
+
 class GitHubNotFound(GitHubError):
     pass
+
+
+class GitHubInvalidRequest(GitHubError):
+    """GitHub understood the request but refused its content (422), for example a comment on a line outside the diff."""
 
 
 class GitHubTransientError(Exception):
@@ -104,11 +112,7 @@ class GitHubClient:
             GitHubError: for problems that retrying won't fix.
             GitHubTransientError: for timeouts, 5xx answers and rate limits.
         """
-        if not is_valid_repo_name(repo):
-            raise GitHubError("invalid repository name")
-        if not isinstance(number, int) or isinstance(number, bool) or number < 1:
-            raise GitHubError("invalid pull request number")
-
+        self._check_target(repo, number)
         files: list[dict] = []
         for page in range(1, MAX_PAGES + 1):
             items = self._get_json(
@@ -122,11 +126,71 @@ class GitHubClient:
                 break
         return files
 
-    def _get_json(self, path: str, params: dict):
-        response = send(self._http, "GET", path, params=params)
+    def list_reviews(self, repo: str, number: int, max_pages: int = 3) -> list[dict]:
+        """The pull request's reviews, oldest first (up to max_pages pages of 100)."""
+        self._check_target(repo, number)
+        reviews: list[dict] = []
+        for page in range(1, max_pages + 1):
+            items = self._get_json(
+                f"/repos/{repo}/pulls/{number}/reviews", params={"per_page": FILES_PER_PAGE, "page": page}
+            )
+            if not isinstance(items, list):
+                raise GitHubError("GitHub returned an unexpected answer")
+            reviews.extend(i for i in items if isinstance(i, dict))
+            if len(items) < FILES_PER_PAGE:
+                break
+        return reviews
 
+    def create_review(self, repo: str, number: int, commit_id: str, body: str, comments: list[dict]) -> dict:
+        """
+        Post a review on a pull request: a body plus comments on lines of the diff.
+
+        It is submitted as a plain comment, never as an approval or a request for
+        changes. All of it is created in one request, or none of it.
+
+        Raises:
+            GitHubInvalidRequest: GitHub refused the content, usually because a
+                comment points at a line that isn't part of the diff.
+            GitHubForbidden: the token may not write to pull requests.
+        """
+        self._check_target(repo, number)
+        payload = {"commit_id": commit_id, "event": "COMMENT", "body": body}
+        if comments:
+            payload["comments"] = comments
+        return self._send_json("POST", f"/repos/{repo}/pulls/{number}/reviews", payload)
+
+    def create_check_run(self, repo: str, head_sha: str, name: str, conclusion: str, title: str, summary: str) -> dict:
+        """Report a finished check on a commit. Needs the App's "Checks" write permission."""
+        if not is_valid_repo_name(repo):
+            raise GitHubError("invalid repository name")
+        payload = {
+            "name": name,
+            "head_sha": head_sha,
+            "status": "completed",
+            "conclusion": conclusion,
+            "output": {"title": title, "summary": summary},
+        }
+        return self._send_json("POST", f"/repos/{repo}/check-runs", payload)
+
+    @staticmethod
+    def _check_target(repo: str, number: int) -> None:
+        if not is_valid_repo_name(repo):
+            raise GitHubError("invalid repository name")
+        if not isinstance(number, int) or isinstance(number, bool) or number < 1:
+            raise GitHubError("invalid pull request number")
+
+    def _get_json(self, path: str, params: dict):
+        return self._read(send(self._http, "GET", path, params=params), ok=(200,))
+
+    def _send_json(self, method: str, path: str, payload: dict) -> dict:
+        data = self._read(send(self._http, method, path, json=payload), ok=(200, 201))
+        if not isinstance(data, dict):
+            raise GitHubError("GitHub returned an unexpected answer")
+        return data
+
+    def _read(self, response: httpx.Response, ok: tuple):
         status = response.status_code
-        if status == 200:
+        if status in ok:
             try:
                 return response.json()
             except ValueError as e:
@@ -136,9 +200,14 @@ class GitHubClient:
         if is_rate_limited(response):
             raise GitHubRateLimited("GitHub is rate limiting this token")
         if status == 403:
-            raise GitHubAuthError("GitHub refused access (403). The token may lack access to this repository.")
+            raise GitHubForbidden(
+                "GitHub refused access (403). The token may lack access to this repository, "
+                "or a permission this needs."
+            )
         if status == 404:
             raise GitHubNotFound("GitHub says the pull request was not found, or the token cannot see it")
+        if status == 422:
+            raise GitHubInvalidRequest("GitHub refused the request's content (422)")
         if status >= 500:
             raise GitHubTransientError(f"GitHub had a problem ({status})")
         raise GitHubError(f"GitHub answered with an unexpected status ({status})")

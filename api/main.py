@@ -17,7 +17,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from api.routes import changesets, scan, webhooks
-from core.github_pipeline import build_preparer_from_env
+from core.github_pipeline import build_github_hooks_from_env
 from core.worker import Worker
 from services.github_webhook import MIN_SECRET_CHARS, parse_allowed_repos
 from db.migrate import require_current
@@ -69,6 +69,7 @@ def create_app(
     webhook_key_id=None,
     github_allowed_repos=None,
     github_preparer=None,
+    github_publisher=None,
 ) -> FastAPI:
     """
     Build the app.
@@ -99,7 +100,9 @@ def create_app(
         github_allowed_repos: Repositories ("owner/repo" or "owner/*") whose pull
             requests are reviewed. Defaults to $GITHUB_ALLOWED_REPOS. Empty means all.
         github_preparer: Downloads a webhook changeset's files for the embedded
-            worker. Defaults to one built from $GITHUB_TOKEN.
+            worker. Defaults to one built from the GitHub App settings or $GITHUB_TOKEN.
+        github_publisher: Posts finished reviews to their pull requests for the
+            embedded worker. Defaults to one built from the GitHub App settings.
     """
     if session_factory is None:
         from db.database import SessionLocal
@@ -131,9 +134,13 @@ def create_app(
             require_current(session_factory.kw["bind"])
         worker = thread = None
         if embedded_worker:
+            preparer, publisher = github_preparer, github_publisher
+            if preparer is None:
+                preparer, default_publisher = build_github_hooks_from_env()
+                publisher = publisher or default_publisher
             worker = Worker(
                 session_factory, llm_factory, poll_interval=worker_poll_interval,
-                prepare=github_preparer or build_preparer_from_env(),
+                prepare=preparer, publish=publisher,
             )
             thread = threading.Thread(target=worker.run_forever, name="embedded-worker", daemon=True)
             thread.start()

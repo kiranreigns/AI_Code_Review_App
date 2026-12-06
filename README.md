@@ -16,7 +16,7 @@ Reviews code changes with an OpenAI model. It can work from a git repository (sc
 - **HTTP API**: submit a set of file diffs, get a `202` straight away, and fetch the reviews when they are ready.
 - **API keys**: every API route needs a key. Each key sees only its own changesets.
 - **Durable job queue**: submitted reviews run in separate worker processes. Queued work survives restarts, and a job whose worker crashes is picked up by another worker.
-- **GitHub App**: install the App on an account, and opening or pushing to a pull request queues a review of its changed files automatically. A webhook on a single repository with a personal token works too.
+- **GitHub App**: install the App on an account, and opening or pushing to a pull request queues a review of its changed files automatically. The review is posted on the pull request as line comments with one-click suggestions, plus a check run. A webhook on a single repository with a personal token works too.
 
 ## Requirements
 
@@ -53,6 +53,7 @@ GITHUB_APP_PRIVATE_KEY_PATH=/secrets/app.pem   # the App's private key file. Nee
 WEBHOOK_API_KEY_ID=1                 # optional with an App: default API key that can read webhook reviews
 GITHUB_TOKEN=github_pat_...          # only for a webhook on a single repository (no App)
 GITHUB_ALLOWED_REPOS=me/repo,acme/*  # optional allow list. Unset accepts any repository
+GITHUB_POST_REVIEWS=true             # false keeps reviews in this app and posts nothing to pull requests
 GITHUB_API_URL=https://api.github.com  # change only for GitHub Enterprise
 ```
 
@@ -255,7 +256,7 @@ One App can be installed on any number of accounts and repositories. It needs no
 1. On GitHub go to **Settings → Developer settings → GitHub Apps → New GitHub App** and fill in:
    - **Webhook URL**: `https://your-server/webhooks/github`
    - **Webhook secret**: a random value, for example from `python -c "import secrets; print(secrets.token_hex(32))"`
-   - **Repository permissions**: *Contents* read-only, *Pull requests* read-only. *Metadata* read-only is added automatically.
+   - **Repository permissions**: *Contents* read-only, *Pull requests* **read and write** (to post the review), *Checks* **read and write** (to show the result next to other checks). *Metadata* read-only is added automatically.
    - **Subscribe to events**: *Pull request*
    - Leave "Request user authorization (OAuth) during installation" off.
 2. After creating it, note the **App ID** and click **Generate a private key**. A `.pem` file is downloaded.
@@ -317,6 +318,26 @@ curl -H "X-API-Key: cra_..." http://127.0.0.1:8000/webhooks/github/events
 
 Event status is `received` (queued), `fetched` (files downloaded, review running or done) or `failed`. The review itself is the linked changeset: `GET /changesets/{changeset_id}`.
 
+**Posting the review to the pull request** (GitHub App only). When the review finishes, the worker posts it:
+
+- **One pull request review** on the reviewed commit. Its body has the finding counts and a summary per file. Each finding with a line is a comment on that line, and a finding with replacement code becomes a GitHub *suggestion* the author can apply with one click. Findings about a whole file, and any beyond the 50 most serious, are listed in the body.
+- **One check run** named "AI Code Review" with the counts by severity. Its result is `success`, or `neutral` when there are critical or major findings. It never fails the commit.
+- The review is always a plain comment. It never approves and never requests changes.
+
+Each event shows what happened in `review_status`: `posted`, `failed`, `skipped`, or `null` while it hasn't been posted yet. `review_error` has the reason and `review_url` links to the review.
+
+| Situation | What happens |
+| --- | --- |
+| GitHub is down or rate limiting | The job is retried with backoff. The review is not run again, only the posting |
+| A retry after the review was already posted | Nothing is posted twice. The posted review carries a hidden marker, so even a worker that crashed mid-way recognises it |
+| GitHub refuses the line comments (`422`) | The review is posted once more with every finding listed in the body |
+| The App lacks *Pull requests* write | `review_status` is `failed` with the reason. The review itself is still stored and readable through the API |
+| The App lacks *Checks* write | The review is posted, and `review_error` notes that the check run wasn't created |
+| The review failed, was cancelled, or no file could be reviewed | Nothing is posted |
+| A webhook on one repository (no App), or `GITHUB_POST_REVIEWS=false` | Nothing is posted |
+
+Text written by the model can't notify anyone: `@name` outside code is posted with an invisible break after the `@`.
+
 ### Workers and the queue
 
 - A worker claims the oldest job and keeps a lease on it, renewing the lease between files.
@@ -352,6 +373,7 @@ Event status is `received` (queued), `fetched` (files downloaded, review running
 │   ├── changeset_validation.py  # rules for submitted file paths and diffs
 │   ├── github_pipeline.py    # downloads a pull request's files before its review
 │   ├── github_installations.py  # who installed the App, their repositories, linking to API keys
+│   ├── github_publisher.py   # posts a finished review to its pull request
 │   ├── job_queue.py          # durable database-backed queue with leases
 │   ├── worker.py             # worker loop
 │   └── api_keys.py           # create, revoke and check API keys
@@ -393,7 +415,7 @@ Event status is `received` (queued), `fetched` (files downloaded, review running
 | `changeset_files` | One submitted file: its diff, status, review (Markdown), summary or error |
 | `review_findings` | One finding of a file's review: line, severity, category, title, body, suggestion |
 | `jobs` | Queue: status, attempts, lease owner and expiry, retry time, last error |
-| `webhook_events` | One GitHub delivery: delivery id (unique), repository, pull request, commit, status, notes or error, linked changeset and installation |
+| `webhook_events` | One GitHub delivery: delivery id (unique), repository, pull request, commit, status, notes or error, linked changeset and installation, and where its review was posted |
 | `github_installations` | One account that installed the GitHub App: GitHub's installation id, account, status, linked API key |
 | `repositories` | A repository an installation shared with the App: GitHub's id, name, when access was removed |
 
@@ -430,7 +452,10 @@ TEST_DATABASE_URL=postgresql+psycopg2://postgres:test@localhost:55432/postgres u
 - **Surrounding code** is only included for a file's latest stored change, because the database stores current file content, not the content at each commit.
 - **Import detection is a heuristic**, and a single hunk larger than the diff limit is truncated.
 - **A request body without a `Content-Length` header** (chunked upload) isn't stopped by the body limit, so put a reverse proxy with its own limit in front of a public deployment. The 50 KB per file and 500 KB total limits still apply once the body is parsed.
-- **Webhook reviews aren't posted back to GitHub.** Read them through the API. Commenting on the pull request is a possible next step.
+- **Posting to pull requests has not been run against GitHub itself.** It is tested with a faked GitHub, like the rest of the App flow.
+- **Every push gets a full new review.** The whole pull request is reviewed again and posted as a new review, so earlier findings can repeat. Reviewing only the new commits is a later step.
+- **A retried changeset isn't posted again.** If a partial review was posted and you retry its failed files through the API, the new results are stored but not added to the pull request.
+- **Only App installations get reviews posted.** A webhook on one repository with a personal token stores its reviews without posting them.
 - **The GitHub App flow has not been run against GitHub itself.** Signing, tokens and installation events are tested with a faked GitHub. `python main.py github check` is the first real test once you create the App.
 - **Installation tokens are cached per worker process**, not shared between workers, so each worker asks GitHub for its own (one request per installation per hour).
 - **An installation's reviews are read through one linked API key.** Per-user access comes with accounts (a later step).

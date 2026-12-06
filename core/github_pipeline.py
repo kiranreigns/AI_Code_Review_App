@@ -15,7 +15,7 @@ from core.changeset_validation import MAX_FILES, MAX_TOTAL_DIFF_BYTES, FileChang
 from core.changeset_review import PrepareFailed
 from db.models import Changeset, ChangesetFile, WebhookEvent
 from services.github_app import GitHubApp, build_app_from_env
-from services.github_client import DEFAULT_API_URL, GitHubAuthError, GitHubClient, GitHubError
+from services.github_client import DEFAULT_API_URL, GitHubClient, GitHubError
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +113,10 @@ class GitHubPreparer:
     def _download(self, session: Session, event: WebhookEvent) -> list[dict]:
         installation = event.installation
         if installation is not None and self.app is not None:
-            return self._download_as_installation(installation.installation_id, event)
+            return self.app.call(
+                installation.installation_id,
+                lambda client: client.pull_request_files(event.repo, event.pr_number),
+            )
         if self.client is not None:
             return self.client.pull_request_files(event.repo, event.pr_number)
         if installation is not None:
@@ -121,22 +124,6 @@ class GitHubPreparer:
                                        "runs, so the pull request's files can't be downloaded")
         self._fail(session, event, "GITHUB_TOKEN is not set where the worker runs, "
                                    "so the pull request's files can't be downloaded")
-
-    def _download_as_installation(self, github_installation_id: int, event: WebhookEvent) -> list[dict]:
-        try:
-            return self._fetch_with_installation_token(github_installation_id, event)
-        except GitHubAuthError:
-            # A cached token can stop working early (the installation's access
-            # changed). Try once more with a new one before giving up.
-            self.app.forget_token(github_installation_id)
-            return self._fetch_with_installation_token(github_installation_id, event)
-
-    def _fetch_with_installation_token(self, github_installation_id: int, event: WebhookEvent) -> list[dict]:
-        client = self.app.client_for(github_installation_id)
-        try:
-            return client.pull_request_files(event.repo, event.pr_number)
-        finally:
-            client.close()
 
     @staticmethod
     def _fail(session: Session, event: WebhookEvent, message: str):
@@ -153,6 +140,22 @@ def build_preparer_from_env() -> GitHubPreparer:
     Raises:
         ValueError: if the App's settings are incomplete or its key can't be used.
     """
+    return build_github_hooks_from_env()[0]
+
+
+def build_github_hooks_from_env():
+    """
+    The worker's two GitHub steps, from the environment: (preparer, publisher).
+    They share one GitHubApp, and so one cache of installation tokens. The
+    publisher is None when there is no App or GITHUB_POST_REVIEWS is off.
+
+    Raises:
+        ValueError: if the App's settings are incomplete or its key can't be used.
+    """
+    from core.github_publisher import GitHubPublisher, post_reviews_enabled
+
     token = os.getenv("GITHUB_TOKEN", "").strip()
     client = GitHubClient(token, base_url=os.getenv("GITHUB_API_URL") or DEFAULT_API_URL) if token else None
-    return GitHubPreparer(client, build_app_from_env())
+    app = build_app_from_env()
+    publisher = GitHubPublisher(app) if app is not None and post_reviews_enabled() else None
+    return GitHubPreparer(client, app), publisher

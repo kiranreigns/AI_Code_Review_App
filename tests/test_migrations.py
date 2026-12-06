@@ -262,6 +262,29 @@ def test_the_github_app_migration_can_be_undone(engine):
     assert "installation_id" not in cols and "delivery_id" in cols
 
 
+def test_the_posted_review_columns_are_added_and_can_be_removed(engine):
+    from alembic import command
+
+    upgrade(engine, "0005")
+    with engine.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO webhook_events (id, delivery_id, event, repo, status) "
+            "VALUES (3, 'delivery-0001', 'pull_request', 'octo/app', 'fetched')"
+        ))
+    upgrade(engine)
+    new = {"review_status", "review_error", "github_review_id", "review_url", "check_run_id", "posted_at"}
+    assert new <= {c["name"] for c in inspect(engine).get_columns("webhook_events")}
+    with engine.connect() as conn:
+        assert tuple(conn.execute(text("SELECT status, review_status FROM webhook_events")).one()) == ("fetched", None)
+
+    config = migrate._config()
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0005")
+    cols = {c["name"] for c in inspect(engine).get_columns("webhook_events")}
+    assert not new & cols and "installation_id" in cols
+
+
 # --- schema checks -------------------------------------------------------------
 
 def test_require_current_explains_how_to_fix_it(engine):

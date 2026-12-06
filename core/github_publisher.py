@@ -1,0 +1,260 @@
+"""Posting a finished review back to its pull request.
+
+One pull request review carries everything: a summary in its body and one
+comment per finding on the line it is about. A check run on the commit shows the
+outcome next to the other checks. Only reviews that came from a GitHub App
+installation are posted.
+"""
+
+import logging
+import os
+import re
+from collections import Counter
+from datetime import datetime
+from typing import Optional
+
+from sqlalchemy.orm import Session
+
+from db.models import Changeset, ReviewFinding, WebhookEvent
+from services.github_app import GitHubApp
+from services.github_client import GitHubClient, GitHubError, GitHubInvalidRequest, GitHubTransientError
+from services.review_schema import SEVERITIES
+
+logger = logging.getLogger(__name__)
+
+CHECK_NAME = "AI Code Review"
+MAX_INLINE_COMMENTS = 50  # the rest are listed in the review body
+MAX_BODY_CHARS = 60000  # GitHub's limit is 65536
+MAX_COMMENT_CHARS = 60000
+MAX_LISTED_FILES = 100
+BLOCKING_SEVERITIES = ("critical", "major")  # these make the check "neutral" instead of "success"
+FINAL_STATUSES = ("posted", "failed", "skipped")
+
+_CODE = re.compile(r"(```.*?```|`[^`\n]*`)", re.DOTALL)
+_MENTION = re.compile(r"@(?=[A-Za-z0-9])")
+ZERO_WIDTH_BREAK = "@\u200b"  # "@" plus a zero-width space: reads the same, notifies nobody
+
+
+def marker(event: WebhookEvent) -> str:
+    """A hidden tag in the review body, used to recognise a review this app already posted."""
+    return f"<!-- ai-code-review event:{event.id} commit:{event.head_sha} -->"
+
+
+def plain(text: str) -> str:
+    """
+    Make model-written text safe to post. The diff under review is untrusted and
+    can steer the model, so nothing it writes may notify people: "@name" outside
+    code gets an invisible break after the "@". Text inside code is left as is
+    (it never notifies, and a decorator like @cache must stay copyable).
+    """
+    parts = _CODE.split(text)
+    return "".join(part if i % 2 else _MENTION.sub(ZERO_WIDTH_BREAK, part) for i, part in enumerate(parts))
+
+
+def code(text: str) -> str:
+    """Text as inline code. Backticks in it would end the code span early."""
+    return "`" + text.replace("`", "'") + "`"
+
+
+def _fence(text: str) -> str:
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    return "`" * max(3, longest + 1)
+
+
+def comment_body(finding: ReviewFinding) -> str:
+    """One finding as a comment on its line, with a suggestion GitHub can apply in one click."""
+    parts = [f"**{plain(finding.title)}**", f"_{finding.severity} · {finding.category}_"]
+    if finding.body:
+        parts.append(plain(finding.body))
+    if finding.suggestion is not None:
+        fence = _fence(finding.suggestion)
+        parts.append(f"{fence}suggestion\n{finding.suggestion}\n{fence}")
+    return "\n\n".join(parts)[:MAX_COMMENT_CHARS]
+
+
+def inline_comment(path: str, finding: ReviewFinding) -> dict:
+    """The finding as GitHub's review comment: on one line, or on a range of the new file."""
+    comment = {"path": path, "side": "RIGHT", "body": comment_body(finding)}
+    if finding.end_line is not None and finding.end_line > finding.line:
+        comment.update(start_line=finding.line, start_side="RIGHT", line=finding.end_line)
+    else:
+        comment["line"] = finding.line
+    return comment
+
+
+def _listed(path: str, finding: ReviewFinding) -> str:
+    """A finding as a list item in the review body."""
+    where = code(path if finding.line is None else f"{path}:{finding.line}")
+    text = f"- **{plain(finding.title)}** ({finding.severity} · {finding.category}) {where}"
+    return f"{text}\n  {plain(finding.body)}" if finding.body else text
+
+
+def count_text(counts: Counter) -> str:
+    total = sum(counts.values())
+    if total == 0:
+        return "No issues found."
+    detail = ", ".join(f"{counts[s]} {s}" for s in SEVERITIES if counts[s])
+    return f"{total} finding{'s' if total != 1 else ''}: {detail}."
+
+
+class ReviewPost:
+    """What will be sent to GitHub for one changeset."""
+
+    def __init__(self, event: WebhookEvent, changeset: Changeset, inline: bool = True):
+        self.event = event
+        reviewed = [f for f in changeset.files if f.status == "completed"]
+        self.not_reviewed = [f for f in changeset.files if f.status != "completed"]
+        self.reviewed_count = len(reviewed)
+
+        pairs = [(f.path, finding) for f in reviewed for finding in f.findings]
+        self.counts = Counter(finding.severity for _, finding in pairs)
+        # Most serious first, so those keep their place on the line if there are too many.
+        ranked = sorted(pairs, key=lambda p: SEVERITIES.index(p[1].severity) if p[1].severity in SEVERITIES else 99)
+        on_a_line = [p for p in ranked if p[1].line is not None] if inline else []
+        self.comments = [inline_comment(path, f) for path, f in on_a_line[:MAX_INLINE_COMMENTS]]
+        shown = {id(f) for _, f in on_a_line[:MAX_INLINE_COMMENTS]}
+        self.in_body = [p for p in ranked if id(p[1]) not in shown]
+        self.summaries = [(f.path, f.summary) for f in reviewed if f.summary]
+
+    def body(self) -> str:
+        sha = (self.event.head_sha or "")[:7]
+        files = f"{self.reviewed_count} file{'s' if self.reviewed_count != 1 else ''}"
+        # The marker comes first so a long body can be cut without losing it.
+        parts = [f"## AI Code Review\n{marker(self.event)}", f"{count_text(self.counts)} Reviewed {files} at {code(sha)}."]
+        if self.summaries:
+            lines = [f"- {code(path)}: {plain(summary)}" for path, summary in self.summaries[:MAX_LISTED_FILES]]
+            parts.append("### Summary\n" + "\n".join(lines))
+        if self.in_body:
+            title = "### Other findings" if self.comments else "### Findings"
+            parts.append(title + "\n" + "\n".join(_listed(path, f) for path, f in self.in_body))
+        if self.not_reviewed:
+            lines = [f"- {code(f.path)}: {plain(f.error or f.status)}" for f in self.not_reviewed[:MAX_LISTED_FILES]]
+            more = len(self.not_reviewed) - MAX_LISTED_FILES
+            if more > 0:
+                lines.append(f"- and {more} more")
+            parts.append(
+                f"<details><summary>Files not reviewed ({len(self.not_reviewed)})</summary>\n\n"
+                + "\n".join(lines) + "\n\n</details>"
+            )
+        if self.event.notes:
+            parts.append(f"_{plain(self.event.notes)}_")
+        text = "\n\n".join(parts)
+        return text if len(text) <= MAX_BODY_CHARS else text[:MAX_BODY_CHARS] + "\n\n… (shortened)"
+
+    def check(self) -> tuple[str, str, str]:
+        """(conclusion, title, summary) for the check run. Findings never fail the check."""
+        serious = sum(self.counts[s] for s in BLOCKING_SEVERITIES)
+        conclusion = "neutral" if serious else "success"
+        title = count_text(self.counts)
+        rows = "\n".join(f"| {s} | {self.counts[s]} |" for s in SEVERITIES)
+        summary = f"{title}\n\n| Severity | Findings |\n| --- | --- |\n{rows}"
+        if self.not_reviewed:
+            summary += f"\n\n{len(self.not_reviewed)} file(s) were not reviewed."
+        return conclusion, title, summary
+
+
+class GitHubPublisher:
+    """
+    Posts a finished review to GitHub. Called by the worker after the review, and
+    again if the job is retried, so every step checks what was already done.
+
+    A problem that retrying won't fix (the App may not write to pull requests,
+    the pull request is gone) is recorded on the event and does not fail the
+    review. A transient one is raised, so the queue retries the job. The review
+    itself is not repeated.
+    """
+
+    def __init__(self, app: Optional[GitHubApp], check_runs: bool = True):
+        self.app = app
+        self.check_runs = check_runs
+
+    def __call__(self, session: Session, changeset: Changeset) -> None:
+        event = session.query(WebhookEvent).filter(WebhookEvent.changeset_id == changeset.id).one_or_none()
+        if event is None or event.installation is None or event.review_status in FINAL_STATUSES:
+            return
+        if changeset.status not in ("completed", "partial"):
+            return  # failed or cancelled: there is nothing worth posting
+        if not any(f.status == "completed" for f in changeset.files):
+            self._finish(session, event, "skipped", "no files were reviewed")
+            return
+        if self.app is None:
+            self._finish(session, event, "skipped", "the GitHub App is not configured where the worker runs")
+            return
+
+        try:
+            note = self.app.call(
+                event.installation.installation_id,
+                lambda client: self._publish(session, event, changeset, client),
+            )
+        except GitHubTransientError as e:
+            event.review_error = f"not posted yet: {e}"[:2000]
+            session.commit()
+            raise
+        except GitHubError as e:
+            logger.warning("Could not post the review of %s#%s: %s", event.repo, event.pr_number, e)
+            self._finish(session, event, "failed", str(e))
+            return
+        self._finish(session, event, "posted", note)
+        logger.info("Posted the review of %s#%s", event.repo, event.pr_number)
+
+    def _publish(self, session: Session, event: WebhookEvent, changeset: Changeset, client: GitHubClient) -> Optional[str]:
+        post = ReviewPost(event, changeset)
+        if event.github_review_id is None:
+            review = self._existing_review(client, event) or self._create_review(client, event, changeset, post)
+            review_id = review.get("id")
+            if not isinstance(review_id, int) or isinstance(review_id, bool):
+                raise GitHubError("GitHub returned no review id")
+            url = review.get("html_url")
+            event.github_review_id = review_id
+            event.review_url = url if isinstance(url, str) and url.startswith("https://") else None
+            session.commit()  # remembered before the next call, so a retry can't post it twice
+
+        note = None
+        if self.check_runs and event.check_run_id is None:
+            conclusion, title, summary = post.check()
+            try:
+                check = client.create_check_run(event.repo, event.head_sha, CHECK_NAME, conclusion, title, summary)
+            except GitHubError as e:  # a transient error is not a GitHubError, so it propagates and is retried
+                # The review is what matters. Typically the App lacks the Checks permission.
+                note = f"the check run was not created: {e}"
+            else:
+                check_id = check.get("id")
+                event.check_run_id = check_id if isinstance(check_id, int) and not isinstance(check_id, bool) else None
+                session.commit()
+        return note
+
+    @staticmethod
+    def _existing_review(client: GitHubClient, event: WebhookEvent) -> Optional[dict]:
+        """A review posted by an earlier attempt that crashed before it could be recorded."""
+        tag = marker(event)
+        for review in client.list_reviews(event.repo, event.pr_number):
+            if isinstance(review.get("body"), str) and tag in review["body"]:
+                return review
+        return None
+
+    @staticmethod
+    def _create_review(client: GitHubClient, event: WebhookEvent, changeset: Changeset, post: ReviewPost) -> dict:
+        try:
+            return client.create_review(event.repo, event.pr_number, event.head_sha, post.body(), post.comments)
+        except GitHubInvalidRequest:
+            if not post.comments:
+                raise
+            # GitHub refuses the whole review if one comment's line isn't in its
+            # diff. Keep every finding by listing them in the body instead.
+            logger.warning("GitHub refused the line comments for %s#%s. Posting them in the body.",
+                           event.repo, event.pr_number)
+            fallback = ReviewPost(event, changeset, inline=False)
+            return client.create_review(event.repo, event.pr_number, event.head_sha, fallback.body(), [])
+
+    @staticmethod
+    def _finish(session: Session, event: WebhookEvent, status: str, note: Optional[str]) -> None:
+        event.review_status = status
+        event.review_error = note[:2000] if note else None
+        if status == "posted":
+            event.posted_at = datetime.now()
+        session.commit()
+
+
+def post_reviews_enabled() -> bool:
+    """GITHUB_POST_REVIEWS=false keeps reviews in this app only. The default is to post."""
+    return os.getenv("GITHUB_POST_REVIEWS", "true").strip().lower() not in ("0", "false", "no", "off")

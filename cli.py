@@ -182,10 +182,10 @@ def cmd_worker(args) -> int:
     except migrate.SchemaOutOfDate as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
-    from core.github_pipeline import build_preparer_from_env
+    from core.github_pipeline import build_github_hooks_from_env
 
     try:
-        preparer = build_preparer_from_env()
+        preparer, publisher = build_github_hooks_from_env()
     except ValueError as e:  # the GitHub App settings are incomplete or the key is unusable
         print(f"Error: {e}", file=sys.stderr)
         return 2
@@ -196,7 +196,7 @@ def cmd_worker(args) -> int:
         worker = Worker(
             get_session, get_default_client,
             poll_interval=args.poll_interval, lease_seconds=args.lease_seconds,
-            prepare=preparer,
+            prepare=preparer, publish=publisher,
         )
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)

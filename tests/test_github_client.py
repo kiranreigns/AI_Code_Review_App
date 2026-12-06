@@ -5,6 +5,8 @@ from services.github_client import (
     GitHubAuthError,
     GitHubClient,
     GitHubError,
+    GitHubForbidden,
+    GitHubInvalidRequest,
     GitHubNotFound,
     GitHubRateLimited,
     GitHubTransientError,
@@ -148,3 +150,94 @@ def test_ordinary_repository_names_are_accepted(repo):
     from services.github_client import is_valid_repo_name
 
     assert is_valid_repo_name(repo)
+
+
+# --- writing: reviews and check runs ------------------------------------------------------
+
+def recording(answer):
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return answer if isinstance(answer, httpx.Response) else httpx.Response(200, json=answer)
+
+    return seen, client_with(handler)
+
+
+def test_create_review_posts_a_comment_review_on_the_commit():
+    import json
+
+    seen, client = recording({"id": 5})
+    comments = [{"path": "a.py", "line": 2, "side": "RIGHT", "body": "x"}]
+    assert client.create_review("octo/app", 7, "c" * 40, "body", comments) == {"id": 5}
+    (request,) = seen
+    assert (request.method, request.url.path) == ("POST", "/repos/octo/app/pulls/7/reviews")
+    assert json.loads(request.content) == {"commit_id": "c" * 40, "event": "COMMENT", "body": "body", "comments": comments}
+
+
+def test_create_review_without_comments_leaves_the_field_out():
+    import json
+
+    seen, client = recording({"id": 5})
+    client.create_review("octo/app", 7, "c" * 40, "body", [])
+    assert "comments" not in json.loads(seen[0].content)
+
+
+def test_create_check_run_reports_a_completed_check():
+    import json
+
+    seen, client = recording(httpx.Response(201, json={"id": 8}))
+    assert client.create_check_run("octo/app", "c" * 40, "AI Code Review", "neutral", "title", "summary") == {"id": 8}
+    assert seen[0].url.path == "/repos/octo/app/check-runs"
+    assert json.loads(seen[0].content) == {
+        "name": "AI Code Review", "head_sha": "c" * 40, "status": "completed", "conclusion": "neutral",
+        "output": {"title": "title", "summary": "summary"},
+    }
+
+
+def test_list_reviews_follows_pages_up_to_the_limit():
+    pages = []
+
+    def handler(request):
+        pages.append(int(request.url.params["page"]))
+        return httpx.Response(200, json=[{"id": i} for i in range(100)])
+
+    assert len(client_with(handler).list_reviews("octo/app", 7, max_pages=2)) == 200
+    assert pages == [1, 2]
+
+
+@pytest.mark.parametrize("status, expected", [
+    (422, GitHubInvalidRequest), (403, GitHubForbidden), (401, GitHubAuthError),
+    (404, GitHubNotFound), (500, GitHubTransientError), (429, GitHubRateLimited),
+])
+def test_write_failures_are_sorted_like_read_failures(status, expected):
+    _, client = recording(httpx.Response(status))
+    with pytest.raises(expected):
+        client.create_review("octo/app", 7, "c" * 40, "body", [])
+
+
+def test_a_missing_permission_is_an_auth_error_but_a_distinct_one():
+    assert issubclass(GitHubForbidden, GitHubAuthError)
+    _, client = recording(httpx.Response(401))
+    with pytest.raises(GitHubAuthError) as e:
+        client.create_review("octo/app", 7, "c" * 40, "body", [])
+    assert not isinstance(e.value, GitHubForbidden)
+
+
+@pytest.mark.parametrize("call", [
+    lambda c: c.create_review("../etc", 7, "c" * 40, "b", []),
+    lambda c: c.create_review("octo/app", 0, "c" * 40, "b", []),
+    lambda c: c.list_reviews("octo/app/x", 7),
+    lambda c: c.create_check_run("octo", "c" * 40, "n", "success", "t", "s"),
+])
+def test_bad_targets_never_reach_github(call):
+    seen, client = recording({"id": 1})
+    with pytest.raises(GitHubError):
+        call(client)
+    assert seen == []
+
+
+def test_a_write_answered_with_a_list_is_an_error():
+    _, client = recording([1, 2])
+    with pytest.raises(GitHubError):
+        client.create_review("octo/app", 7, "c" * 40, "b", [])
