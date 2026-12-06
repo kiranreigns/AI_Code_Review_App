@@ -1,22 +1,26 @@
 # AI Code Review App
 
-A code review assistant that scans a repository, extracts its git history, stores both in a database, and (in progress) uses an OpenAI model to review the code.
+Reviews code changes with an OpenAI model. It can work from a git repository (scan it, then review its commits from the command line) or as an HTTP API that accepts diffs and reviews them in the background.
 
-> **Status:** early development. The data pipeline (scan → git history → database) works. The AI review step and a unified CLI are not wired up yet.
+> **Status:** early development. The CLI, review engine and API are built and tested with a mocked model. A real model call has been checked end to end, but review quality and cost at volume are not yet measured. See [Known limitations](#known-limitations).
 
 ## Features
 
-- **Repository scanner**: walks a repo, reads source files (`.py`, `.js`, `.java`, `.cpp`, `.ts`) and detects their language. It skips `.git`, `node_modules`, `__pycache__` and `.venv`.
-- **Git history extraction**: pulls recent commits (default 50) and per-file diffs with GitPython. You can filter by author or file extension.
-- **Database storage**: SQLAlchemy models for files, commits and file/commit links. SQLite by default, and any SQLAlchemy URL works (for example Postgres via `psycopg2`).
-- **File sync**: updates stored files when content changes, adds new files, and tracks deletions.
-- **OpenAI client setup**: loads the API key from the environment and returns a client and model name.
+- **Repository scanner**: reads source files (`.py`, `.js`, `.java`, `.cpp`, `.ts`), detects their language, and skips `.git`, `node_modules`, `__pycache__` and `.venv`.
+- **Git history extraction**: stores recent commits (default 50) and the diff of every file in each commit, using GitPython.
+- **Diff parser**: turns unified diffs (full `git diff` output, a single-file diff, or hunks only) into files, hunks and numbered lines.
+- **Context for reviews**: for each changed file it gathers file info, recent history, related files (imports, importers, files changed together), an outline of the APIs it imports, and surrounding code the diff doesn't already show. The context is cut to a size budget.
+- **Review engine**: reviews a commit file by file. Large diffs are split between hunks, model calls run in parallel, and reviews are stored. Repeating a review of unchanged input makes no API call.
+- **Error handling**: the LLM client retries rate limits, connection errors and server errors with exponential backoff. The engine keeps going when one file fails, stops after repeated failures, and stops on an authentication error while keeping finished reviews.
+- **HTTP API**: submit a set of file diffs, get a `202` straight away, and fetch the reviews when they are ready.
+- **API keys**: every API route needs a key. Each key sees only its own changesets.
+- **Durable job queue**: submitted reviews run in separate worker processes. Queued work survives restarts, and a job whose worker crashes is picked up by another worker.
 
 ## Requirements
 
 - Python 3.13+
-- [uv](https://docs.astral.sh/uv/) (a `uv.lock` is used) or pip
-- An OpenAI API key (only for the AI features)
+- [uv](https://docs.astral.sh/uv/) (or pip)
+- An OpenAI API key for anything that calls the model
 
 ## Setup
 
@@ -30,62 +34,169 @@ Create a `.env` file:
 
 ```env
 OPENAI_API_KEY=sk-...
-# Optional. Defaults to sqlite:///codebase.db
-DATABASE_URL=sqlite:///codebase.db
+
+# Optional
+DATABASE_URL=sqlite:///codebase.db   # default. Any SQLAlchemy URL works, for example Postgres
+OPENAI_MODEL=...                     # overrides the default model
+MAX_ACTIVE_PER_KEY=10                # unfinished changesets one API key may have at once
+EMBEDDED_WORKER=false                # true runs a worker inside the API process (development)
 ```
 
-## Usage
+The default model name is set in `services/llm_client.py`. If your account doesn't have it, set `OPENAI_MODEL`.
 
-Run each module from the project root.
+## Command line
+
+Run commands from the project root with `uv run python main.py ...`.
 
 ```bash
-# Scan this repo, extract commits, and store everything in the database
-python -m core.db_population
+# Scan a repository: store its files, commits and diffs
+python main.py scan [PATH] [--max-commits N] [--reset]
 
-# Check the OpenAI client configuration
-python -m services.openai_setup
-
-# Seed the database with sample data (for testing file sync)
-python -m db.db_setup
+# Review a stored commit (full hash or unique prefix), or the latest N commits
+python main.py review COMMIT
+python main.py review --last 5 --workers 4 --max-files 20
+python main.py review COMMIT --format markdown -o review.md
+python main.py review COMMIT --refresh      # ignore stored reviews and call the model again
 ```
 
-Note: `init_db()` drops and recreates all tables, so `core.db_population` resets existing data on each run.
+- `scan --reset` deletes all stored data first. Without it, existing data is kept.
+- `--max-files` caps how many files are sent to the model in one run, which limits cost.
+- The exit code is `1` if any file failed or the run stopped early, and `2` for bad arguments.
+
+## HTTP API
+
+The API stores submitted changesets and queues them. Workers do the reviewing.
+
+### 1. Create an API key
+
+```bash
+python main.py api-key create my-script     # prints the key once. It can't be shown again
+python main.py api-key list
+python main.py api-key revoke 1
+```
+
+Only a hash of each key is stored. Send the key in the `X-API-Key` header.
+
+### 2. Start the API and a worker
+
+```bash
+# Terminal 1: the API
+uv run uvicorn api.main:app
+
+# Terminal 2: a worker (needs OPENAI_API_KEY)
+python main.py worker
+```
+
+For local development you can skip the second terminal: set `EMBEDDED_WORKER=true` and the API process runs a worker itself. In production, run separate worker processes.
+
+Interactive docs are at http://127.0.0.1:8000/docs. Use the **Authorize** button there to enter your key.
+
+### 3. Submit and fetch
+
+```bash
+curl -X POST http://127.0.0.1:8000/changesets \
+  -H "X-API-Key: cra_..." -H "content-type: application/json" \
+  -d '{
+        "commit_message": "Fix off-by-one in pager",
+        "files": [{"path": "pager.py", "diff": "@@ -1,2 +1,3 @@\n a\n+b\n c\n"}]
+      }'
+# 202 {"id": 1, "status": "pending", "file_count": 1, "status_url": ".../changesets/1"}
+
+curl -H "X-API-Key: cra_..." http://127.0.0.1:8000/changesets/1
+```
+
+| Method and path | What it does |
+| --- | --- |
+| `POST /changesets` | Validate and store a changeset, queue its review, return `202` with a `Location` header |
+| `GET /changesets/{id}` | Status and per-file reviews. `404` if it isn't yours |
+| `GET /changesets` | Your changesets, newest first (`limit` 1-100, `offset`) |
+| `GET /health` | Liveness check (no key needed) |
+
+Each entry in `files` is the diff for **one** file. A request is rejected with `422` if a diff is empty, malformed or covers several files, if paths repeat, or if there are more than 50 files. It gets `429` if the key already has too many unfinished changesets.
+
+**Changeset status:** `pending` → `running` → `completed`, `partial` (some files failed) or `failed`. Each file is `pending`, `completed`, `failed` or `skipped` (binary or deleted files).
+
+### Workers and the queue
+
+- A worker claims the oldest job and keeps a lease on it, renewing the lease between files.
+- If a worker dies, its lease expires and another worker takes the job over. Files that were already reviewed are not reviewed again.
+- Unexpected errors retry with backoff, up to 3 attempts. After that the job and its changeset are marked `failed`.
+- `python main.py worker --once` processes what is queued and exits. `--poll-interval` and `--lease-seconds` tune the loop. The lease must be longer than the slowest single file review.
+- Stop a worker with Ctrl+C or SIGTERM. It finishes its current job first.
+- Several workers can share one database. With SQLite use one worker, and use Postgres for more.
 
 ## Project structure
 
 ```
 .
+├── api/
+│   ├── main.py               # create_app(): app factory, optional embedded worker
+│   ├── auth.py               # X-API-Key dependency
+│   ├── deps.py               # per-request database session
+│   ├── schemas.py            # Pydantic request/response models and validation
+│   └── routes/changesets.py  # submit, fetch and list changesets
 ├── core/
-│   ├── scanner.py        # RepositoryScanner: finds and reads code files
-│   ├── storage.py        # store_code_files: upsert scanned files
-│   ├── file_sync.py      # sync_repository_files: add/update/delete sync
-│   └── db_population.py  # populate_database: files + commits into the DB
+│   ├── scanner.py            # RepositoryScanner: finds and reads code files
+│   ├── storage.py            # store files and per-file diffs
+│   ├── file_sync.py          # add/update/delete sync of stored files
+│   ├── db_population.py      # populate_database: files, commits and diffs
+│   ├── diff_parser.py        # unified diff parser
+│   ├── import_resolver.py    # import graph and API outlines (Python/JS/TS/Java)
+│   ├── context_generator.py  # builds the context sent with each diff
+│   ├── review_engine.py      # batching, parallel workers, cost cap, failure guards
+│   ├── review_store.py       # stored reviews keyed by an input hash
+│   ├── changeset_review.py   # reviews one API changeset (run by workers)
+│   ├── job_queue.py          # durable database-backed queue with leases
+│   ├── worker.py             # worker loop
+│   └── api_keys.py           # create, revoke and check API keys
 ├── db/
-│   ├── models.py         # CodeFile, Commit, FileCommit
-│   ├── database.py       # engine, sessions, init_db
-│   └── db_setup.py       # sample test data
+│   ├── models.py             # all tables
+│   ├── database.py           # engine, sessions, init_db, reset_db
+│   └── db_setup.py           # sample data for testing file sync
 ├── services/
-│   └── openai_setup.py   # OpenAI client and model config
-├── git_extractor.py      # GitHistoryExtractor
-├── commit_file_linker.py # link commits to their file changes
-├── project_setup.py      # standalone dataclass examples
-├── cli.py                # CLI entry point (see known issues)
-├── main.py               # placeholder entry point
-└── test_scanner.py       # scanner test
+│   ├── openai_setup.py       # builds the OpenAI client from the environment
+│   ├── llm_client.py         # LLMClient: prompt, retries, backoff, error types
+│   └── review_generator.py   # shared default client
+├── git_extractor.py          # GitHistoryExtractor
+├── commit_file_linker.py     # link commits to their file changes
+├── cli.py / main.py          # command line entry point
+├── project_setup.py          # standalone dataclass examples
+├── test_scanner.py           # scanner test
+└── tests/                    # pytest suite
 ```
 
 ## Data model
 
-| Table          | Columns                                                |
-| -------------- | ------------------------------------------------------ |
-| `code_files`   | `id`, `file_path` (unique), `content`, `language`, `last_updated` |
-| `commits`      | `id`, `hash` (unique), `message`, `author`, `date`     |
-| `file_commits` | `id`, `file_id` → code_files, `commit_id` → commits, `diff_text` |
+| Table | Purpose |
+| --- | --- |
+| `code_files` | Scanned files: `file_path` (unique), `content`, `language` |
+| `commits` | `hash` (unique), `message`, `author`, `date` |
+| `file_commits` | One file's diff in one commit (unique per file and commit) |
+| `reviews` | Latest review for a file change, with the `input_hash` that produced it |
+| `api_keys` | Key hash, name, prefix, last-used and revoked times. Never the key itself |
+| `changesets` | Submitted changesets: status, commit message, owning key |
+| `changeset_files` | One submitted file: its diff, status, review text or error |
+| `jobs` | Queue: status, attempts, lease owner and expiry, retry time, last error |
 
-## Known issues and roadmap
+**Stored reviews and the cache.** `input_hash` covers the model, the prompt template, the commit message, the context and the diff. If any of them changes, the stored review is treated as stale and regenerated on the next run. That includes editing the prompt, so a prompt change regenerates everything once.
 
-- `cli.py` imports `repository_scanner`, which no longer exists. The scanner now lives at `core.scanner`, so the import needs updating.
-- `commit_file_linker.link_commit_to_files` returns inside the loop, so it only checks the first change.
-- `db_population` stores commits but doesn't yet populate `file_commits` with diffs.
-- The model name in `services/openai_setup.py` is hard-coded. Check that it's valid for your account.
-- Next steps: send diffs to the OpenAI model, generate review comments, and add a working CLI.
+## Tests
+
+```bash
+uv run pytest
+```
+
+The suite uses a fake model, so it makes no API calls.
+
+## Known limitations
+
+- **No migrations.** Tables are created with `create_all`, which doesn't change existing tables. After a model change, a database created earlier needs the affected tables dropped or recreated (`scan --reset` wipes everything). Alembic is the planned fix.
+- **One database for all repositories.** File paths from different repositories can collide.
+- **API submissions have no repository**, so they get no history or surrounding code.
+- **API keys are basic.** They don't expire, have no scopes and no admin role. There is a per-key cap on unfinished changesets but no full rate limiter.
+- **SQLite with several workers.** Concurrent writers can hit lock errors. Use Postgres for more than one worker.
+- **Surrounding code** is only included for a file's latest stored change, because the database stores current file content, not the content at each commit.
+- **Import detection is a heuristic**, and a single hunk larger than the diff limit is truncated.
+- `commit_file_linker.link_commit_to_files` returns inside its loop, so it only checks the first change.
+- `review` needs `OPENAI_API_KEY` even when every review is already stored.
+- Review quality, the default 4000-character context budget and the default of 4 workers have not been tuned on real data.
