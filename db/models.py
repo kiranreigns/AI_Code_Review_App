@@ -57,6 +57,9 @@ class Changeset(Base):
   # pending -> running -> completed | partial | failed
   status = Column(String, nullable=False, default='pending', index=True)
   error = Column(Text)  # set when the whole run failed or was interrupted
+  # Which API key submitted it. Only that key can read it. Null for rows created
+  # before authentication existed, which no key can see.
+  api_key_id = Column(Integer, ForeignKey('api_keys.id'), index=True)
   created_at = Column(DateTime, default=datetime.now)
   completed_at = Column(DateTime)
   files = relationship('ChangesetFile', back_populates='changeset',
@@ -74,3 +77,33 @@ class ChangesetFile(Base):
   review_text = Column(Text)
   error = Column(Text)  # failure or skip reason
   changeset = relationship('Changeset', back_populates='files')
+
+
+class ApiKey(Base):
+  """A credential for the API. Only a hash of the key is stored, never the key."""
+  __tablename__ = 'api_keys'
+  id = Column(Integer, primary_key=True)
+  name = Column(String, nullable=False)
+  key_hash = Column(String, nullable=False, unique=True)
+  prefix = Column(String)  # first characters of the key, to recognise it in listings
+  created_at = Column(DateTime, default=datetime.now)
+  last_used_at = Column(DateTime)
+  revoked_at = Column(DateTime)
+
+
+class Job(Base):
+  """A queued review. Workers claim jobs under a time-limited lease (UTC times)."""
+  __tablename__ = 'jobs'
+  id = Column(Integer, primary_key=True)
+  changeset_id = Column(Integer, ForeignKey('changesets.id'), nullable=False, unique=True)
+  # queued -> running -> done | failed. A running job whose lease expires is
+  # picked up again (its worker crashed), until max_attempts is reached.
+  status = Column(String, nullable=False, default='queued', index=True)
+  attempts = Column(Integer, nullable=False, default=0)
+  max_attempts = Column(Integer, nullable=False, default=3)
+  locked_by = Column(String)
+  lease_expires_at = Column(DateTime)
+  run_after = Column(DateTime)  # don't start before this (retry backoff)
+  last_error = Column(Text)
+  created_at = Column(DateTime)
+  finished_at = Column(DateTime)
