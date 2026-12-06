@@ -5,6 +5,7 @@ description = "This is a code review assistant"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    "alembic>=1.20.1",
     "dotenv>=0.9.9",
     "fastapi>=0.165.1",
     "gitpython>=3.1.62",

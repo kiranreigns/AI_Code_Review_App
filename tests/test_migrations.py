@@ -1,0 +1,264 @@
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from alembic.autogenerate import compare_metadata
+from alembic.runtime.migration import MigrationContext
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+import cli
+from api.main import create_app
+from db import migrate
+from db.database import init_db, reset_db
+from db.migrate import SchemaOutOfDate, current_revision, head_revision, is_current, require_current, upgrade
+from db.models import ApiKey, Base, Changeset, ChangesetFile, CodeFile
+
+ROOT = Path(__file__).resolve().parent.parent
+APP_TABLES = {
+    "api_keys", "changeset_files", "changesets", "code_files",
+    "commits", "file_commits", "jobs", "reviews",
+}
+
+
+def memory_engine():
+    return create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+
+
+@pytest.fixture
+def engine():
+    return memory_engine()
+
+
+def tables(engine):
+    return set(inspect(engine).get_table_names())
+
+
+def index_names(engine, table):
+    return {i["name"] for i in inspect(engine).get_indexes(table)}
+
+
+# --- a fresh database ---------------------------------------------------------
+
+def test_upgrade_creates_every_table(engine):
+    upgrade(engine)
+    assert tables(engine) == APP_TABLES | {"alembic_version"}
+    assert current_revision(engine) == head_revision()
+    assert is_current(engine)
+
+
+def test_migrations_match_the_models(engine):
+    """If this fails, a model changed without a migration: run alembic revision --autogenerate."""
+    upgrade(engine)
+    with engine.connect() as conn:
+        diff = compare_metadata(MigrationContext.configure(conn, opts={"compare_type": True}), Base.metadata)
+    assert diff == []
+
+
+def test_there_is_a_single_head():
+    from alembic.script import ScriptDirectory
+
+    assert len(ScriptDirectory.from_config(migrate._config()).get_heads()) == 1
+
+
+def test_upgrading_twice_is_harmless(engine):
+    upgrade(engine)
+    upgrade(engine)
+    assert is_current(engine)
+
+
+def test_indexes_are_created(engine):
+    upgrade(engine)
+    assert {"ix_changesets_status", "ix_changesets_api_key_id"} <= index_names(engine, "changesets")
+    assert "ix_jobs_status" in index_names(engine, "jobs")
+    assert "ix_changeset_files_changeset_id" in index_names(engine, "changeset_files")
+
+
+def test_downgrade_removes_the_tables(engine):
+    from alembic import command
+
+    upgrade(engine)
+    config = migrate._config()
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "base")
+    assert tables(engine) == {"alembic_version"}
+    assert current_revision(engine) is None
+
+
+# --- adopting databases built before migrations existed ------------------------
+
+def test_a_database_made_by_create_all_is_adopted_without_losing_data(engine):
+    Base.metadata.create_all(engine)
+    s = sessionmaker(bind=engine)()
+    s.add(CodeFile(file_path="a.py", content="x", language="Python"))
+    s.add(ApiKey(name="k", key_hash="h"))
+    s.commit()
+    assert current_revision(engine) is None and not is_current(engine)
+
+    upgrade(engine)
+
+    assert is_current(engine)
+    s = sessionmaker(bind=engine)()
+    assert s.query(CodeFile).one().file_path == "a.py"
+    assert s.query(ApiKey).one().name == "k"
+
+
+def test_a_partial_database_gets_only_the_missing_tables(engine):
+    for name in ("code_files", "commits", "file_commits"):  # a scan-only database
+        Base.metadata.tables[name].create(engine)
+    s = sessionmaker(bind=engine)()
+    s.add(CodeFile(file_path="a.py", content="x", language="Python"))
+    s.commit()
+
+    upgrade(engine)
+
+    assert tables(engine) == APP_TABLES | {"alembic_version"}
+    assert sessionmaker(bind=engine)().query(CodeFile).count() == 1
+
+
+def test_a_changesets_table_from_before_api_keys_is_repaired(engine):
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE changesets (id INTEGER NOT NULL, commit_message TEXT, "
+            "status VARCHAR NOT NULL, error TEXT, created_at DATETIME, completed_at DATETIME, "
+            "PRIMARY KEY (id))"
+        ))
+        conn.execute(text("CREATE INDEX ix_changesets_status ON changesets (status)"))
+        conn.execute(text("INSERT INTO changesets (id, status, commit_message) VALUES (7, 'completed', 'old')"))
+    Base.metadata.tables["changeset_files"].create(engine)
+    with engine.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO changeset_files (changeset_id, path, diff_text, status) "
+            "VALUES (7, 'a.py', 'd', 'completed')"
+        ))
+
+    upgrade(engine)
+
+    assert is_current(engine)
+    assert "api_key_id" in {c["name"] for c in inspect(engine).get_columns("changesets")}
+    assert "ix_changesets_api_key_id" in index_names(engine, "changesets")
+    assert any(fk["referred_table"] == "api_keys" for fk in inspect(engine).get_foreign_keys("changesets"))
+    s = sessionmaker(bind=engine)()
+    old = s.query(Changeset).one()
+    assert (old.id, old.commit_message, old.api_key_id) == (7, "old", None)  # unowned: no key can see it
+    assert [f.path for f in old.files] == ["a.py"]  # related rows survive the table rebuild
+
+
+def test_the_repaired_database_matches_the_models(engine):
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE changesets (id INTEGER NOT NULL, commit_message TEXT, "
+            "status VARCHAR NOT NULL, error TEXT, created_at DATETIME, completed_at DATETIME, "
+            "PRIMARY KEY (id))"
+        ))
+        conn.execute(text("CREATE INDEX ix_changesets_status ON changesets (status)"))
+    upgrade(engine)
+    with engine.connect() as conn:
+        diff = compare_metadata(MigrationContext.configure(conn, opts={"compare_type": True}), Base.metadata)
+    assert diff == []
+
+
+# --- schema checks -------------------------------------------------------------
+
+def test_require_current_explains_how_to_fix_it(engine):
+    with pytest.raises(SchemaOutOfDate, match="python main.py db upgrade"):
+        require_current(engine)
+    Base.metadata.create_all(engine)  # tables but no migration history
+    with pytest.raises(SchemaOutOfDate):
+        require_current(engine)
+    upgrade(engine)
+    require_current(engine)
+
+
+def test_init_db_runs_the_migrations(engine):
+    init_db(engine)
+    assert is_current(engine)
+
+
+def test_reset_db_wipes_data_and_starts_over(engine):
+    init_db(engine)
+    s = sessionmaker(bind=engine)()
+    s.add(CodeFile(file_path="a.py", content="x", language="Python"))
+    s.commit()
+    s.close()
+
+    reset_db(engine)
+
+    assert is_current(engine)
+    assert tables(engine) == APP_TABLES | {"alembic_version"}
+    assert sessionmaker(bind=engine)().query(CodeFile).count() == 0
+
+
+# --- API and worker refuse to run on an unmigrated database --------------------
+
+def test_the_api_refuses_to_start_on_an_unmigrated_database(engine):
+    app = create_app(sessionmaker(bind=engine), lambda: None, verify_schema=True)
+    with pytest.raises(SchemaOutOfDate):
+        with TestClient(app):
+            pass
+
+
+def test_the_api_starts_on_a_migrated_database(engine):
+    upgrade(engine)
+    app = create_app(sessionmaker(bind=engine), lambda: None, verify_schema=True)
+    with TestClient(app) as c:
+        assert c.get("/health").status_code == 200
+
+
+def test_the_api_never_creates_tables_itself(engine):
+    app = create_app(sessionmaker(bind=engine), lambda: None)
+    with TestClient(app):
+        pass
+    assert tables(engine) == set()
+
+
+def test_cli_db_commands(engine, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "engine", engine)
+    assert cli.main(["db", "current"]) == 1
+    assert "Needs an upgrade" in capsys.readouterr().out
+    assert cli.main(["db", "upgrade"]) == 0
+    assert head_revision() in capsys.readouterr().out
+    assert cli.main(["db", "current"]) == 0
+    assert "Up to date" in capsys.readouterr().out
+
+
+def test_worker_refuses_to_run_on_an_unmigrated_database(engine, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "engine", engine)
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    assert cli.main(["worker", "--once"]) == 1
+    assert "db upgrade" in capsys.readouterr().err
+    assert tables(engine) == set()  # and it didn't touch the schema
+
+
+def test_worker_runs_on_a_migrated_database(engine, monkeypatch, capsys):
+    upgrade(engine)
+    monkeypatch.setattr(cli, "engine", engine)
+    monkeypatch.setattr(cli, "get_session", sessionmaker(bind=engine))
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    assert cli.main(["worker", "--once"]) == 0
+    assert "Ran 0 job(s)" in capsys.readouterr().out
+
+
+# --- the alembic command line --------------------------------------------------
+
+def run_alembic(tmp_path, *args):
+    return subprocess.run(
+        [sys.executable, "-m", "alembic", *args],
+        cwd=ROOT,
+        env={**__import__("os").environ, "DATABASE_URL": f"sqlite:///{tmp_path / 'cli.db'}"},
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_alembic_command_line_upgrades_and_reports_no_drift(tmp_path):
+    up = run_alembic(tmp_path, "upgrade", "head")
+    assert up.returncode == 0, up.stderr
+    cur = run_alembic(tmp_path, "current")
+    assert head_revision() in cur.stderr + cur.stdout
+    check = run_alembic(tmp_path, "check")  # fails if the models and migrations disagree
+    assert check.returncode == 0, check.stderr + check.stdout

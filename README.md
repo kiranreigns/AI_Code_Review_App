@@ -44,6 +44,29 @@ EMBEDDED_WORKER=false                # true runs a worker inside the API process
 
 The default model name is set in `services/llm_client.py`. If your account doesn't have it, set `OPENAI_MODEL`.
 
+## Database migrations
+
+The schema is managed with [Alembic](https://alembic.sqlalchemy.org/). Tables are never created implicitly, so set up or update a database with:
+
+```bash
+python main.py db upgrade     # apply pending migrations (creates the tables on a new database)
+python main.py db current     # is the schema up to date? (exit code 1 if not)
+```
+
+- `scan` and `api-key create` run `db upgrade` for you, so a first run on a new machine just works.
+- The **API and the workers refuse to start** on a database that isn't up to date, and tell you to run `db upgrade`. In production, run `db upgrade` once as a deploy step, before starting them.
+- **Databases created before migrations existed** are adopted by `db upgrade`: it creates only the missing tables and keeps your data. It also fixes an older `changesets` table that lacks `api_key_id`.
+- `scan --reset` deletes all data and rebuilds the tables from the migrations.
+
+**Changing the models** (for developers):
+
+```bash
+uv run alembic revision --autogenerate -m "describe the change"   # then read the generated file
+python main.py db upgrade
+```
+
+Always read the generated migration, since autogenerate can miss things such as renames. A test fails if the models and migrations disagree, so a forgotten migration is caught. `uv run alembic check` does the same from the command line.
+
 ## Command line
 
 Run commands from the project root with `uv run python main.py ...`.
@@ -59,7 +82,7 @@ python main.py review COMMIT --format markdown -o review.md
 python main.py review COMMIT --refresh      # ignore stored reviews and call the model again
 ```
 
-- `scan --reset` deletes all stored data first. Without it, existing data is kept.
+- `scan --reset` deletes all stored data first (and rebuilds the tables). Without it, existing data is kept.
 - `--max-files` caps how many files are sent to the model in one run, which limits cost.
 - The exit code is `1` if any file failed or the run stopped early, and `2` for bad arguments.
 
@@ -152,7 +175,10 @@ Each entry in `files` is the diff for **one** file. A request is rejected with `
 ├── db/
 │   ├── models.py             # all tables
 │   ├── database.py           # engine, sessions, init_db, reset_db
+│   ├── migrate.py            # run and check migrations from the app
 │   └── db_setup.py           # sample data for testing file sync
+├── migrations/               # Alembic environment and versions/
+├── alembic.ini
 ├── services/
 │   ├── openai_setup.py       # builds the OpenAI client from the environment
 │   ├── llm_client.py         # LLMClient: prompt, retries, backoff, error types
@@ -190,7 +216,8 @@ The suite uses a fake model, so it makes no API calls.
 
 ## Known limitations
 
-- **No migrations.** Tables are created with `create_all`, which doesn't change existing tables. After a model change, a database created earlier needs the affected tables dropped or recreated (`scan --reset` wipes everything). Alembic is the planned fix.
+- **Migrations adopt old databases only approximately.** The baseline migration creates missing tables and repairs one known older shape, but it doesn't compare the columns of tables that already exist. A database that drifted in some other way needs a manual fix.
+- **Run `db upgrade` once per deploy.** Migrations don't take a lock, so two processes upgrading the same Postgres database at once can collide. SQLite can't roll back a half-finished schema change, so back up the file before upgrading anything that matters.
 - **One database for all repositories.** File paths from different repositories can collide.
 - **API submissions have no repository**, so they get no history or surrounding code.
 - **API keys are basic.** They don't expire, have no scopes and no admin role. There is a per-key cap on unfinished changesets but no full rate limiter.

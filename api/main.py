@@ -14,7 +14,7 @@ from fastapi import FastAPI
 
 from api.routes import changesets
 from core.worker import Worker
-from db.models import Base
+from db.migrate import require_current
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +36,7 @@ def create_app(
     embedded_worker=None,
     max_active_per_key=None,
     worker_poll_interval=1.0,
+    verify_schema=False,
 ) -> FastAPI:
     """
     Build the app.
@@ -50,6 +51,9 @@ def create_app(
             separate worker processes instead.
         max_active_per_key: Unfinished changesets one key may have at once.
             Defaults to $MAX_ACTIVE_PER_KEY, then 10.
+        verify_schema: Refuse to start unless the database has been migrated to the
+            latest revision (python main.py db upgrade). Tables are never created
+            implicitly. The module-level ``app`` turns this on.
     """
     if session_factory is None:
         from db.database import SessionLocal
@@ -62,7 +66,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        Base.metadata.create_all(bind=session_factory.kw["bind"])
+        if verify_schema:
+            require_current(session_factory.kw["bind"])
         worker = thread = None
         if embedded_worker:
             worker = Worker(session_factory, llm_factory, poll_interval=worker_poll_interval)
@@ -90,4 +95,4 @@ def create_app(
     return app
 
 
-app = create_app()
+app = create_app(verify_schema=True)
