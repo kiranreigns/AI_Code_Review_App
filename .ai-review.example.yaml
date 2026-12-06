@@ -1,0 +1,20 @@
+# Copy to .ai-review.yaml in the root of a repository's default branch.
+# Every setting is optional. See "Per-repository settings" in the README.
+
+enabled: true
+
+paths:
+  # include: ["src/**"]
+  exclude:
+    - "*.lock"
+    - "**/generated/**"
+    - "docs/"
+
+instructions: |
+  Focus on correctness and security. Don't comment on formatting: a formatter handles it.
+
+path_instructions:
+  - paths: ["migrations/**"]
+    instructions: Check that every migration can be undone.
+
+min_severity: minor

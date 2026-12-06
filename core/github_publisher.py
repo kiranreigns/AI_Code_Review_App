@@ -122,6 +122,13 @@ def already_posted(session: Session, event: WebhookEvent) -> set[str]:
     return {fp for (fp,) in rows}
 
 
+def posts_severity(minimum: Optional[str], severity: str) -> bool:
+    """Is a finding of this severity at or above the repository's minimum? No minimum posts everything."""
+    if minimum not in SEVERITIES or severity not in SEVERITIES:
+        return True
+    return SEVERITIES.index(severity) <= SEVERITIES.index(minimum)
+
+
 def can_comment_on(file: ChangesetFile, finding: ReviewFinding) -> bool:
     """
     Can GitHub attach a comment to this finding's line?
@@ -159,7 +166,11 @@ class ReviewPost:
         self.not_reviewed = [f for f in changeset.files if f.status != "completed"]
         self.reviewed_count = len(reviewed)
 
-        every = [(f, finding) for f in reviewed for finding in f.findings]
+        found = [(f, finding) for f in reviewed for finding in f.findings]
+        # The repository can set the lowest severity it wants to hear about.
+        # Findings below it stay in this app but are left out of everything posted.
+        every = [(f, finding) for f, finding in found if posts_severity(event.min_severity, finding.severity)]
+        self.below_minimum = len(found) - len(every)
         fresh = [(f, finding) for f, finding in every if finding.fingerprint not in already]
         self.repeated = len(every) - len(fresh)
         self.all_counts = Counter(finding.severity for _, finding in every)  # for the check run
@@ -184,6 +195,10 @@ class ReviewPost:
             headline += (f" {self.repeated} finding{'s' if self.repeated != 1 else ''} already reported "
                          "in an earlier review of this pull request "
                          f"{'are' if self.repeated != 1 else 'is'} not repeated.")
+        if self.below_minimum:
+            headline += (f" {self.below_minimum} finding{'s' if self.below_minimum != 1 else ''} below this "
+                         f"repository's minimum severity ({self.event.min_severity}) "
+                         f"{'are' if self.below_minimum != 1 else 'is'} not shown.")
         parts = [f"## AI Code Review\n{marker(self.event)}", headline]
         if self.summaries:
             lines = [f"- {code(path)}: {plain(summary)}" for path, summary in self.summaries[:MAX_LISTED_FILES]]

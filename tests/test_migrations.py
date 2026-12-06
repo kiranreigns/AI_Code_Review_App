@@ -305,6 +305,25 @@ def test_the_incremental_review_columns_are_added_and_can_be_removed(engine):
     assert not any(has(t, c) for t, c in added) and has("review_findings", "title")
 
 
+def test_the_repo_config_columns_are_added_and_can_be_removed(engine):
+    from alembic import command
+
+    def has(table, column):
+        return column in {c["name"] for c in inspect(engine).get_columns(table)}
+
+    added = [("changeset_files", "instructions"), ("webhook_events", "min_severity")]
+    upgrade(engine, "0007")
+    assert not any(has(t, c) for t, c in added)
+    upgrade(engine)
+    assert all(has(t, c) for t, c in added)
+
+    config = migrate._config()
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0007")
+    assert not any(has(t, c) for t, c in added) and has("webhook_events", "base_sha")
+
+
 # --- schema checks -------------------------------------------------------------
 
 def test_require_current_explains_how_to_fix_it(engine):

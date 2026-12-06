@@ -16,6 +16,7 @@ Reviews code changes with an OpenAI model. It can work from a git repository (sc
 - **HTTP API**: submit a set of file diffs, get a `202` straight away, and fetch the reviews when they are ready.
 - **API keys**: every API route needs a key. Each key sees only its own changesets.
 - **Durable job queue**: submitted reviews run in separate worker processes. Queued work survives restarts, and a job whose worker crashes is picked up by another worker.
+- **Per-repository settings**: a `.ai-review.yaml` file sets which paths are reviewed, extra instructions for the model, and the lowest severity to post.
 - **GitHub App**: install the App on an account, and opening or pushing to a pull request queues a review of its changed files automatically. The review is posted on the pull request as line comments with one-click suggestions, plus a check run. A webhook on a single repository with a personal token works too.
 
 ## Requirements
@@ -318,6 +319,32 @@ curl -H "X-API-Key: cra_..." http://127.0.0.1:8000/webhooks/github/events
 
 Event status is `received` (queued), `fetched` (files downloaded, review running or done) or `failed`. The review itself is the linked changeset: `GET /changesets/{changeset_id}`.
 
+**Per-repository settings.** A repository can tune its reviews with a `.ai-review.yaml` file in the root of its **default branch**. Every setting is optional:
+
+```yaml
+enabled: true                 # false turns reviews off for this repository
+
+paths:
+  include: ["src/**"]         # review only these files (default: all)
+  exclude: ["*.lock", "docs/", "**/generated/**"]   # never review these. Exclude wins over include
+
+instructions: |               # extra guidance for every file
+  We target Python 3.13. Don't ask for type comments.
+
+path_instructions:            # extra guidance for matching files, added to the above
+  - paths: ["migrations/**"]
+    instructions: Check that every migration can be undone.
+
+min_severity: minor           # critical | major | minor | nit. Findings below this are not posted
+```
+
+- **Patterns:** `*` matches within one directory, `**` across directories, `?` one character. A pattern without a slash (`*.lock`) matches that file name in any directory, and a trailing slash (`docs/`) means everything under that directory. Matching is case-sensitive.
+- **The file is read from the default branch, never from the pull request.** A pull request that adds or edits `.ai-review.yaml` can't change how it is itself reviewed. The change applies once it is merged.
+- **A mistake in the file never blocks reviews.** If it isn't valid YAML, has an unknown setting (a typo such as `enabld`) or a bad value, the whole file is ignored, the review runs with the defaults, and the posted review says what to fix.
+- **`min_severity` only affects what is posted.** Findings below it are still stored and returned by the API.
+- **Limits:** the file at most 64 KB, 50 patterns per list, 20 `path_instructions` rules, 2,000 characters per instruction.
+- Files left out by `paths` are not sent to the model, so they cost nothing.
+
 **Later pushes are reviewed incrementally.** When a pull request gets new commits and its previous commit was reviewed in full, only the changes since that commit are reviewed. The event's `base_sha` shows the commit a review started from (`null` for a review of the whole pull request).
 
 | Situation | What is reviewed |
@@ -388,6 +415,7 @@ Text written by the model can't notify anyone: `@name` outside code is posted wi
 │   ├── github_pipeline.py    # downloads a pull request's files before its review
 │   ├── github_installations.py  # who installed the App, their repositories, linking to API keys
 │   ├── github_publisher.py   # posts a finished review to its pull request
+│   ├── repo_config.py        # .ai-review.yaml: settings, path patterns, validation
 │   ├── job_queue.py          # durable database-backed queue with leases
 │   ├── worker.py             # worker loop
 │   └── api_keys.py           # create, revoke and check API keys
@@ -467,6 +495,8 @@ TEST_DATABASE_URL=postgresql+psycopg2://postgres:test@localhost:55432/postgres u
 - **Import detection is a heuristic**, and a single hunk larger than the diff limit is truncated.
 - **A request body without a `Content-Length` header** (chunked upload) isn't stopped by the body limit, so put a reverse proxy with its own limit in front of a public deployment. The 50 KB per file and 500 KB total limits still apply once the body is parsed.
 - **Posting to pull requests has not been run against GitHub itself.** It is tested with a faked GitHub, like the rest of the App flow.
+- **The config is read on every review.** One extra GitHub request per review, with no caching. A change to the file applies from the next review, and does not re-review open pull requests.
+- **Instructions are trusted as the maintainers' words.** Anyone who can push to the default branch can steer the reviews of that repository through `instructions`. They can't change the reply format, and the model's text still can't notify people.
 - **Fingerprints are approximate.** Two different problems of the same category on the same line of code count as one, so the second is not posted. A problem the model reports on a different line the next time is posted again.
 - **A finding that was fixed is not marked as resolved.** Its comment stays on the pull request until someone resolves it.
 - **Incremental reviews see less.** The model gets only the new changes, not the rest of the pull request, so it can miss a problem that needs both.
