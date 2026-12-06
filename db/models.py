@@ -80,6 +80,7 @@ class ChangesetFile(Base):
   # reviewed commit. This is the file's diff in the whole pull request, which is
   # what decides where a comment may be placed. Null for a full review.
   pr_diff_text = Column(Text)
+  instructions = Column(Text)  # the repository's own guidance for reviewing this file (.ai-review.yaml)
   review_text = Column(Text)  # the whole review as Markdown
   summary = Column(Text)  # the review's summary on its own
   error = Column(Text)  # failure or skip reason
@@ -166,6 +167,8 @@ class WebhookEvent(Base):
   # Posting the review back to the pull request (GitHub App installations only):
   # null (not posted yet) -> posted | failed | skipped. review_error holds the
   # reason, or a note about a part that could not be done.
+  # The lowest severity that is posted, from the repository's .ai-review.yaml. Null means everything.
+  min_severity = Column(String)
   review_status = Column(String)
   review_error = Column(Text)
   github_review_id = Column(BigInteger)

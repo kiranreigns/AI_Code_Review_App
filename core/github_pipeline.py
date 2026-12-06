@@ -14,11 +14,14 @@ from sqlalchemy.orm import Session
 
 from core.changeset_validation import MAX_FILES, MAX_TOTAL_DIFF_BYTES, FileChangeIn
 from core.changeset_review import PrepareFailed
+from core.repo_config import CONFIG_PATH, MAX_CONFIG_BYTES, RepoConfig
+from core.repo_config import load as load_config
 from db.models import Changeset, ChangesetFile, WebhookEvent
 from services.github_app import GitHubApp, build_app_from_env
 from services.github_client import (
     DEFAULT_API_URL,
     MAX_COMPARE_FILES,
+    GitHubAuthError,
     GitHubClient,
     GitHubError,
 )
@@ -85,6 +88,8 @@ class Download:
     base_sha: Optional[str] = None  # set when items only cover the changes since this commit
     # path -> the file's diff in the whole pull request (incremental reviews only)
     pr_patches: dict[str, str] = field(default_factory=dict)
+    config: RepoConfig = field(default_factory=RepoConfig)
+    config_note: Optional[str] = None  # why the repository's config file was ignored, if it was
 
 
 def previous_reviewed_commit(session: Session, event: WebhookEvent) -> Optional[str]:
@@ -142,6 +147,30 @@ def fetch_changes(client: GitHubClient, event: WebhookEvent, previous_sha: Optio
     return Download(changed, base_sha=previous_sha, pr_patches=pr_patches)
 
 
+def fetch_config(client: GitHubClient, repo: str) -> tuple[RepoConfig, Optional[str]]:
+    """
+    The repository's review settings, from its default branch.
+
+    Deliberately not read from the pull request: its author could otherwise
+    switch the review off or tell the model what to say. A missing file means
+    the defaults. A file that can't be read or understood is ignored with a
+    note, so a mistake in it never blocks reviews.
+    """
+    try:
+        text = client.file_text(repo, CONFIG_PATH, max_bytes=MAX_CONFIG_BYTES)
+    except GitHubAuthError:
+        raise  # the token is the problem, not the file. Handled like any other download failure
+    except GitHubError as e:
+        return RepoConfig(), f"{CONFIG_PATH} was ignored: {e}"
+    return load_config(text)
+
+
+def fetch_everything(client: GitHubClient, event: WebhookEvent, previous_sha: Optional[str]) -> Download:
+    download = fetch_changes(client, event, previous_sha)
+    download.config, download.config_note = fetch_config(client, event.repo)
+    return download
+
+
 class GitHubPreparer:
     """
     Fills in a webhook changeset's files just before it is reviewed.
@@ -165,21 +194,35 @@ class GitHubPreparer:
             return
         previous = previous_reviewed_commit(session, event)
         try:
-            download = self._with_client(session, event, lambda client: fetch_changes(client, event, previous))
+            download = self._with_client(session, event, lambda client: fetch_everything(client, event, previous))
         except GitHubError as e:
             self._fail(session, event, str(e))
 
-        chosen, skipped = select_reviewable_files(download.items)
-        for f in chosen:
-            changeset.files.append(
-                ChangesetFile(path=f.path, diff_text=f.diff, pr_diff_text=download.pr_patches.get(f.path))
-            )
-        notes = describe_skips(skipped)
-        if not chosen:
-            nothing = "Nothing new to review since the last reviewed commit." if download.base_sha \
-                else "The pull request has no changed files."
-            notes = "No reviewable files. " + (notes or nothing)
-        event.status, event.error, event.notes, event.base_sha = "fetched", None, notes, download.base_sha
+        config = download.config
+        if not config.enabled:
+            chosen, skipped = [], []
+            notes = f"Reviews are turned off for this repository in {CONFIG_PATH}."
+        else:
+            wanted = [i for i in download.items if not isinstance(i.get("filename"), str) or config.reviews(i["filename"])]
+            left_out = len(download.items) - len(wanted)
+            chosen, skipped = select_reviewable_files(wanted)
+            for f in chosen:
+                changeset.files.append(ChangesetFile(
+                    path=f.path, diff_text=f.diff, pr_diff_text=download.pr_patches.get(f.path),
+                    instructions=config.instructions_for(f.path) or None,
+                ))
+            notes = describe_skips(skipped)
+            if not chosen:
+                nothing = "Nothing new to review since the last reviewed commit." if download.base_sha \
+                    else "The pull request has no changed files."
+                notes = "No reviewable files. " + (notes or nothing)
+            if left_out:
+                notes = " ".join(filter(None, [notes, f"{left_out} file(s) left out by the path rules in {CONFIG_PATH}."]))
+        if download.config_note:
+            notes = " ".join(filter(None, [notes, download.config_note]))
+        event.status, event.error, event.base_sha = "fetched", None, download.base_sha
+        event.notes = notes[:MAX_NOTE_CHARS] if notes else None
+        event.min_severity = config.min_severity
         session.commit()
         logger.info("Fetched %d file(s) for %s#%s (%d skipped%s)", len(chosen), event.repo, event.pr_number,
                     len(skipped), f", since {download.base_sha[:7]}" if download.base_sha else "")

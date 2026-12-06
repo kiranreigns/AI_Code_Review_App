@@ -1,5 +1,7 @@
 """A small client for the part of the GitHub API this app uses."""
 
+import base64
+import binascii
 import re
 from typing import Optional
 
@@ -12,6 +14,7 @@ MAX_PAGES = 30  # GitHub lists at most 3000 files for a pull request
 _OWNER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")  # GitHub's rules for user and org names
 _REPO_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
 _COMMIT = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+_FILE_PATH = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
 MAX_COMPARE_FILES = 300  # GitHub lists no more than this for a comparison
 
 
@@ -150,6 +153,36 @@ class GitHubClient:
             "status": data.get("status") if isinstance(data.get("status"), str) else "",
             "files": [f for f in files if isinstance(f, dict)] if isinstance(files, list) else [],
         }
+
+    def file_text(self, repo: str, path: str, max_bytes: int = 64 * 1024) -> Optional[str]:
+        """
+        A text file from the repository's default branch, or None if it doesn't exist.
+
+        Raises:
+            GitHubError: the path is a directory, the file is too large, or it isn't UTF-8 text.
+        """
+        if not is_valid_repo_name(repo):
+            raise GitHubError("invalid repository name")
+        if not _FILE_PATH.match(path) or ".." in path.split("/"):
+            raise GitHubError("invalid file path")
+        try:
+            data = self._get_json(f"/repos/{repo}/contents/{path}", params={})
+        except GitHubNotFound:
+            return None
+        if not isinstance(data, dict) or data.get("type") != "file":
+            raise GitHubError(f"{path} is not a file")
+        size = data.get("size")
+        if isinstance(size, int) and size > max_bytes:
+            raise GitHubError(f"{path} is too large")
+        if data.get("encoding") != "base64" or not isinstance(data.get("content"), str):
+            raise GitHubError(f"GitHub did not return the contents of {path}")
+        try:
+            raw = base64.b64decode(data["content"], validate=False)
+            if len(raw) > max_bytes:
+                raise GitHubError(f"{path} is too large")
+            return raw.decode("utf-8")
+        except (binascii.Error, UnicodeDecodeError) as e:
+            raise GitHubError(f"{path} is not a text file") from e
 
     def list_reviews(self, repo: str, number: int, max_pages: int = 3) -> list[dict]:
         """The pull request's reviews, oldest first (up to max_pages pages of 100)."""

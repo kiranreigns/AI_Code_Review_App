@@ -41,6 +41,8 @@ class FakeGitHub:
         self.requests = []
 
     def handler(self, request):
+        if "/contents/" in request.url.path:
+            return httpx.Response(404)  # no .ai-review.yaml (config files are covered in test_repo_config.py)
         self.requests.append(request)
         answer = self.responses.pop(0) if len(self.responses) > 1 else self.responses[0]
         if isinstance(answer, Exception):

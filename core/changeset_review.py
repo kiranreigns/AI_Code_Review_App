@@ -125,7 +125,9 @@ def _review_file(llm, changeset: Changeset, f: ChangesetFile) -> bool:
             f.status, f.error = "skipped", reason
             return False
         chunks = split_into_chunks(file_diff, MAX_DIFF_CHARS)
-        result = review_chunks(llm, f.path, chunks, commit_message=changeset.commit_message)
+        result = review_chunks(
+            llm, f.path, chunks, commit_message=changeset.commit_message, instructions=f.instructions
+        )
         # Stored in the model's order. The ids keep that order.
         f.findings = [
             ReviewFinding(**finding.model_dump(), fingerprint=fingerprint(f.path, finding, f.diff_text))

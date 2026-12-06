@@ -63,12 +63,18 @@ def _snap(line: Optional[int], valid: list[int]) -> Optional[int]:
     return nearest if abs(nearest - line) <= SNAP_DISTANCE else None
 
 
-def review_chunk(llm, path: str, chunk: str, commit_message=None, context=None) -> ReviewResult:
-    """Review one chunk. Reviewers that only return text are supported too."""
+def review_chunk(llm, path: str, chunk: str, commit_message=None, context=None, instructions=None) -> ReviewResult:
+    """
+    Review one chunk. Reviewers that only return text are supported too.
+
+    `instructions` is the repository's own guidance. It is only passed on when
+    there is some, so reviewers that don't know about it keep working.
+    """
+    extra = {"instructions": instructions} if instructions else {}
     structured = getattr(llm, "review_structured", None)
     if structured is None:
-        return ReviewResult(raw=llm.review_diff(path, chunk, commit_message=commit_message, context=context))
-    result = structured(path, chunk, commit_message=commit_message, context=context)
+        return ReviewResult(raw=llm.review_diff(path, chunk, commit_message=commit_message, context=context, **extra))
+    result = structured(path, chunk, commit_message=commit_message, context=context, **extra)
     try:
         hunks = commentable_lines(chunk)
     except ValueError:
@@ -76,9 +82,11 @@ def review_chunk(llm, path: str, chunk: str, commit_message=None, context=None) 
     return result.model_copy(update={"findings": anchor_findings(result.findings, hunks)})
 
 
-def review_chunks(llm, path: str, chunks: list[str], commit_message=None, context=None) -> FileReviewResult:
+def review_chunks(
+    llm, path: str, chunks: list[str], commit_message=None, context=None, instructions=None
+) -> FileReviewResult:
     """Review a file that was split into chunks and merge the results."""
-    results = [review_chunk(llm, path, chunk, commit_message, context) for chunk in chunks]
+    results = [review_chunk(llm, path, chunk, commit_message, context, instructions) for chunk in chunks]
     many = len(results) > 1
 
     findings = [f for r in results for f in r.findings]

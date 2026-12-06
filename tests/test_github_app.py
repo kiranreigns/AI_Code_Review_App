@@ -682,6 +682,8 @@ def test_an_installation_review_falls_back_to_a_personal_token(client, sf):
     seen = []
 
     def personal(request):
+        if "/contents/" in request.url.path:
+            return httpx.Response(404)
         seen.append(request.headers["authorization"])
         return httpx.Response(200, json=[{"filename": "a.py", "patch": PATCH}])
 
