@@ -3,6 +3,8 @@
     python main.py scan [PATH] [--max-commits N] [--reset]
     python main.py review COMMIT [--format markdown] [--output FILE]
     python main.py review --last N [--workers N] [--max-files N]
+    python main.py api-key create NAME | list | revoke ID
+    python main.py worker [--once] [--poll-interval S]
 
 Reviews are stored, so repeating a review of unchanged input makes no API
 call. Use --refresh to regenerate.
@@ -11,11 +13,13 @@ call. Use --refresh to regenerate.
 import argparse
 import logging
 import os
+import signal
 import sys
 from collections import Counter
 
 from git.exc import InvalidGitRepositoryError, NoSuchPathError
 
+from core.api_keys import create_api_key, revoke_api_key
 from core.db_population import populate_database
 from core.review_engine import (
     CommitNotFoundError,
@@ -24,7 +28,8 @@ from core.review_engine import (
     format_review_markdown,
 )
 from db.database import get_session, init_db, reset_db
-from db.models import CodeFile, Commit, FileCommit
+from core.worker import Worker
+from db.models import ApiKey, CodeFile, Commit, FileCommit
 from services.llm_client import LLMClient, LLMError
 
 
@@ -129,6 +134,67 @@ def cmd_review(args) -> int:
     return 1 if stats.failed or stats.aborted_reason else 0
 
 
+def cmd_api_key(args) -> int:
+    init_db()
+    session = get_session()
+    try:
+        if args.action == "create":
+            try:
+                row, key = create_api_key(session, args.name)
+            except ValueError as e:
+                print(f"Error: {e}", file=sys.stderr)
+                return 2
+            print(f"Created API key {row.id} ({row.name}).")
+            print("Copy it now. It is stored only as a hash and can't be shown again:\n")
+            print(f"  {key}\n")
+            print("Send it in the X-API-Key header.")
+        elif args.action == "list":
+            rows = session.query(ApiKey).order_by(ApiKey.id).all()
+            if not rows:
+                print("No API keys. Create one with: python main.py api-key create NAME")
+            for r in rows:
+                state = "revoked" if r.revoked_at else "active"
+                used = r.last_used_at.strftime("%Y-%m-%d %H:%M") if r.last_used_at else "never"
+                print(f"{r.id:>4}  {state:<8} {r.prefix}...  {r.name}  (last used: {used})")
+        else:  # revoke
+            if revoke_api_key(session, args.key_id):
+                print(f"Revoked API key {args.key_id}.")
+            else:
+                print(f"Error: no active API key with id {args.key_id}", file=sys.stderr)
+                return 1
+    finally:
+        session.close()
+    return 0
+
+
+def cmd_worker(args) -> int:
+    if not os.getenv("OPENAI_API_KEY"):
+        # A worker without a key would take jobs off the queue only to fail them.
+        print("Error: OPENAI_API_KEY is not set (put it in .env).", file=sys.stderr)
+        return 1
+    from services.review_generator import get_default_client
+
+    init_db()
+    try:
+        worker = Worker(
+            get_session, get_default_client,
+            poll_interval=args.poll_interval, lease_seconds=args.lease_seconds,
+        )
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 2
+
+    if args.once:
+        print(f"Ran {worker.drain()} job(s).")
+        return 0
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: worker.stop())  # finish the current job, then exit
+    print(f"Worker {worker.worker_id} running. Press Ctrl+C to stop.", file=sys.stderr)
+    worker.run_forever()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="code-review", description="AI code review assistant")
     parser.add_argument("-v", "--verbose", action="store_true", help="Show log messages")
@@ -152,6 +218,23 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Ignore stored reviews and call the model again")
     review.add_argument("-o", "--output", help="Write the review to this file")
     review.set_defaults(func=cmd_review)
+
+    keys = sub.add_parser("api-key", help="Manage API keys for the HTTP API")
+    key_sub = keys.add_subparsers(dest="action", required=True)
+    create = key_sub.add_parser("create", help="Create a key (shown once)")
+    create.add_argument("name", help="Who or what the key is for")
+    key_sub.add_parser("list", help="List keys")
+    revoke = key_sub.add_parser("revoke", help="Revoke a key")
+    revoke.add_argument("key_id", type=int)
+    keys.set_defaults(func=cmd_api_key)
+
+    worker = sub.add_parser("worker", help="Run a queue worker that reviews submitted changesets")
+    worker.add_argument("--once", action="store_true", help="Process queued jobs, then exit")
+    worker.add_argument("--poll-interval", type=float, default=2.0, metavar="S",
+                        help="Seconds between checks when idle (default: 2)")
+    worker.add_argument("--lease-seconds", type=float, default=600, metavar="S",
+                        help="How long a job stays claimed without a heartbeat (default: 600)")
+    worker.set_defaults(func=cmd_worker)
     return parser
 
 
