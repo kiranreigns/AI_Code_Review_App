@@ -132,12 +132,21 @@ curl -H "X-API-Key: cra_..." http://127.0.0.1:8000/changesets/1
 | --- | --- |
 | `POST /changesets` | Validate and store a changeset, queue its review, return `202` with a `Location` header |
 | `GET /changesets/{id}` | Status and per-file reviews. `404` if it isn't yours |
-| `GET /changesets` | Your changesets, newest first (`limit` 1-100, `offset`) |
+| `GET /changesets` | Your changesets, newest first by creation date. Filters: `status`, `limit` (default 10, max 100), `offset`. The `X-Total-Count` header gives the number matching the filter |
+| `POST /changesets/{id}/cancel` | Stop an unfinished changeset |
+| `POST /changesets/{id}/retry` | Review the failed files again (failed or partial changesets only) |
+| `DELETE /changesets/{id}` | Delete a finished changeset with its files and reviews |
 | `GET /health` | Liveness check (no key needed) |
 
 Each entry in `files` is the diff for **one** file. A request is rejected with `422` if a diff is empty, malformed or covers several files, if paths repeat, or if there are more than 50 files. It gets `429` if the key already has too many unfinished changesets.
 
-**Changeset status:** `pending` → `running` → `completed`, `partial` (some files failed) or `failed`. Each file is `pending`, `completed`, `failed` or `skipped` (binary or deleted files).
+**Changeset status:** `pending` → `running` → `completed`, `partial` (some files failed), `failed` or `cancelled`. Each file is `pending`, `completed`, `failed` or `skipped` (binary or deleted files, or cancelled before it was reviewed).
+
+**Managing changesets**
+- **Cancel** marks the files not yet reviewed as `skipped`. A file the worker is reviewing at that moment still finishes and keeps its review. Cancelling twice is fine. A finished changeset can't be cancelled (`409`). Cancelled changesets no longer count toward your limit on unfinished ones.
+- **Retry** resets only the failed files and queues the changeset again, so files that already have a review are not sent to the model again. It returns `202`, and it is refused with `409` for a changeset that isn't failed or partial, and with `429` if you're at your limit.
+- **Delete** needs the changeset to be finished. Cancel an unfinished one first, and if a worker is still stopping you get `409`, so try again shortly.
+- All three return `404` for changesets that belong to another key.
 
 ### Workers and the queue
 
