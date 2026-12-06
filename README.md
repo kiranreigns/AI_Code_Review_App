@@ -54,6 +54,24 @@ GITHUB_API_URL=https://api.github.com  # change only for GitHub Enterprise
 
 The default model name is set in `services/llm_client.py`. If your account doesn't have it, set `OPENAI_MODEL`.
 
+## Running with Docker
+
+```bash
+cp .env.example .env          # fill in OPENAI_API_KEY and anything else you need
+docker compose up --build
+```
+
+This starts Postgres, runs the migrations once (the `migrate` service exits when done), then starts the API on http://localhost:8000 and one worker. Create an API key inside the API container:
+
+```bash
+docker compose exec api python main.py api-key create my-script
+```
+
+- Run more workers with `docker compose up --scale worker=3`. With Postgres, workers can safely share the queue.
+- Compose sets `DATABASE_URL` to its own Postgres and ignores the one in `.env`. Data is kept in the `pgdata` volume. `docker compose down --volumes` deletes it.
+- The image runs as a non-root user and can't modify its own code. It is the same image for every role: the default command starts the API, `python main.py worker` starts a worker, and `python main.py db upgrade` migrates. In production, run `db upgrade` as a deploy step before starting the API and workers, like the `migrate` service does.
+- The API trusts `X-Forwarded-*` headers (for the `status_url` and `Location` links), so run it behind a reverse proxy that sets them.
+
 ## Database migrations
 
 The schema is managed with [Alembic](https://alembic.sqlalchemy.org/). Tables are never created implicitly, so set up or update a database with:
@@ -285,8 +303,10 @@ Event status is `received` (queued), `fetched` (files downloaded, review running
 ├── commit_file_linker.py     # link commits to their file changes
 ├── cli.py / main.py          # command line entry point
 ├── project_setup.py          # standalone dataclass examples
-├── test_scanner.py           # scanner test
-└── tests/                    # pytest suite
+├── tests/                    # pytest suite (test_postgres.py needs TEST_DATABASE_URL)
+├── Dockerfile                # one image for the API, workers and migrations
+├── docker-compose.yml        # local stack: Postgres, migrate, API, worker
+└── .github/workflows/ci.yml  # lint, tests on SQLite and Postgres, Docker smoke test
 ```
 
 ## Data model
@@ -308,10 +328,20 @@ Event status is `received` (queued), `fetched` (files downloaded, review running
 ## Tests
 
 ```bash
-uv run pytest
+uv run pytest            # the whole suite, on SQLite
+uv run ruff check .      # lint
 ```
 
-The suite uses a fake model, so it makes no API calls.
+The suite uses a fake model and a fake GitHub, so it makes no API calls.
+
+`tests/test_postgres.py` covers what SQLite can't: migrations on Postgres, foreign keys when deleting, and several workers claiming jobs at once. It is skipped unless `TEST_DATABASE_URL` points at a Postgres database. That database is **wiped** before each test:
+
+```bash
+docker run -d --rm --name review-test-db -e POSTGRES_PASSWORD=test -p 55432:5432 postgres:17-alpine
+TEST_DATABASE_URL=postgresql+psycopg2://postgres:test@localhost:55432/postgres uv run pytest tests/test_postgres.py
+```
+
+**CI** (`.github/workflows/ci.yml`) runs on every pull request and on pushes to `main`. It runs ruff, a check that the models and migrations agree, the full suite, the Postgres tests against a Postgres service, and a Docker job that starts the compose stack and calls `/health`.
 
 ## Known limitations
 

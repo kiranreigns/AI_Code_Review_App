@@ -15,7 +15,7 @@ from api.main import create_app
 from db import migrate
 from db.database import init_db, reset_db
 from db.migrate import SchemaOutOfDate, current_revision, head_revision, is_current, require_current, upgrade
-from db.models import ApiKey, Base, Changeset, ChangesetFile, CodeFile
+from db.models import ApiKey, Base, Changeset, CodeFile
 
 ROOT = Path(__file__).resolve().parent.parent
 APP_TABLES = {

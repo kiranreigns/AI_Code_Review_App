@@ -1,6 +1,10 @@
 __pycache__
 .env
-uv.lock
 .python-version
 # Local databases
 *.db
+
+# Local environments and tools
+.venv/
+.pytest_cache/
+.ruff_cache/
