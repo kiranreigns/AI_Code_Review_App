@@ -285,6 +285,26 @@ def test_the_posted_review_columns_are_added_and_can_be_removed(engine):
     assert not new & cols and "installation_id" in cols
 
 
+def test_the_incremental_review_columns_are_added_and_can_be_removed(engine):
+    from alembic import command
+
+    def has(table, column):
+        return column in {c["name"] for c in inspect(engine).get_columns(table)}
+
+    added = [("webhook_events", "base_sha"), ("changeset_files", "pr_diff_text"), ("review_findings", "fingerprint")]
+    upgrade(engine, "0006")
+    assert not any(has(t, c) for t, c in added)
+    upgrade(engine)
+    assert all(has(t, c) for t, c in added)
+    assert "ix_review_findings_fingerprint" in index_names(engine, "review_findings")
+
+    config = migrate._config()
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0006")
+    assert not any(has(t, c) for t, c in added) and has("review_findings", "title")
+
+
 # --- schema checks -------------------------------------------------------------
 
 def test_require_current_explains_how_to_fix_it(engine):

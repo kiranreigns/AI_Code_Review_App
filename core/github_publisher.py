@@ -15,7 +15,8 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
-from db.models import Changeset, ReviewFinding, WebhookEvent
+from core.diff_parser import commentable_lines
+from db.models import Changeset, ChangesetFile, ReviewFinding, WebhookEvent
 from services.github_app import GitHubApp
 from services.github_client import GitHubClient, GitHubError, GitHubInvalidRequest, GitHubTransientError
 from services.review_schema import SEVERITIES
@@ -97,20 +98,77 @@ def count_text(counts: Counter) -> str:
     return f"{total} finding{'s' if total != 1 else ''}: {detail}."
 
 
+def already_posted(session: Session, event: WebhookEvent) -> set[str]:
+    """
+    Fingerprints of the findings other reviews of this pull request already posted.
+
+    Usually those are earlier reviews. If an older review is posted late (GitHub
+    was down and a newer push got through first), the newer one counts too.
+    """
+    rows = (
+        session.query(ReviewFinding.fingerprint)
+        .join(ChangesetFile, ChangesetFile.id == ReviewFinding.changeset_file_id)
+        .join(WebhookEvent, WebhookEvent.changeset_id == ChangesetFile.changeset_id)
+        .filter(
+            WebhookEvent.repo == event.repo,
+            WebhookEvent.pr_number == event.pr_number,
+            WebhookEvent.installation_id == event.installation_id,
+            WebhookEvent.review_status == "posted",  # never this event: it isn't posted yet
+            ReviewFinding.fingerprint.isnot(None),
+        )
+        .distinct()
+        .all()
+    )
+    return {fp for (fp,) in rows}
+
+
+def can_comment_on(file: ChangesetFile, finding: ReviewFinding) -> bool:
+    """
+    Can GitHub attach a comment to this finding's line?
+
+    Comments go on lines of the pull request's whole diff. A full review was
+    made from that diff, so its lines are fine. An incremental review was made
+    from a smaller diff whose context lines may lie outside it, so each line
+    (and a range as a whole) is checked against the pull request's own diff.
+    """
+    if finding.line is None:
+        return False
+    if file.pr_diff_text is None:
+        return True
+    try:
+        hunks = commentable_lines(file.pr_diff_text)
+    except ValueError:
+        return False
+    last = finding.end_line if finding.end_line is not None else finding.line
+    return any(finding.line in hunk and last in hunk for hunk in hunks)
+
+
 class ReviewPost:
     """What will be sent to GitHub for one changeset."""
 
-    def __init__(self, event: WebhookEvent, changeset: Changeset, inline: bool = True):
+    def __init__(self, event: WebhookEvent, changeset: Changeset, inline: bool = True,
+                 already: frozenset = frozenset()):
+        """
+        Args:
+            inline: False lists every finding in the body instead of on its line.
+            already: Fingerprints of findings posted by earlier reviews of this
+                pull request. Those are counted but not posted again.
+        """
         self.event = event
         reviewed = [f for f in changeset.files if f.status == "completed"]
         self.not_reviewed = [f for f in changeset.files if f.status != "completed"]
         self.reviewed_count = len(reviewed)
 
-        pairs = [(f.path, finding) for f in reviewed for finding in f.findings]
-        self.counts = Counter(finding.severity for _, finding in pairs)
+        every = [(f, finding) for f in reviewed for finding in f.findings]
+        fresh = [(f, finding) for f, finding in every if finding.fingerprint not in already]
+        self.repeated = len(every) - len(fresh)
+        self.all_counts = Counter(finding.severity for _, finding in every)  # for the check run
+        self.counts = Counter(finding.severity for _, finding in fresh)
+        commentable = {id(finding) for f, finding in fresh if inline and can_comment_on(f, finding)}
+        pairs = [(f.path, finding) for f, finding in fresh]
         # Most serious first, so those keep their place on the line if there are too many.
         ranked = sorted(pairs, key=lambda p: SEVERITIES.index(p[1].severity) if p[1].severity in SEVERITIES else 99)
-        on_a_line = [p for p in ranked if p[1].line is not None] if inline else []
+        on_a_line = [p for p in ranked if id(p[1]) in commentable]
         self.comments = [inline_comment(path, f) for path, f in on_a_line[:MAX_INLINE_COMMENTS]]
         shown = {id(f) for _, f in on_a_line[:MAX_INLINE_COMMENTS]}
         self.in_body = [p for p in ranked if id(p[1]) not in shown]
@@ -120,7 +178,13 @@ class ReviewPost:
         sha = (self.event.head_sha or "")[:7]
         files = f"{self.reviewed_count} file{'s' if self.reviewed_count != 1 else ''}"
         # The marker comes first so a long body can be cut without losing it.
-        parts = [f"## AI Code Review\n{marker(self.event)}", f"{count_text(self.counts)} Reviewed {files} at {code(sha)}."]
+        scope = f"the changes since {code(self.event.base_sha[:7])} in {files}" if self.event.base_sha else files
+        headline = f"{count_text(self.counts)} Reviewed {scope} at {code(sha)}."
+        if self.repeated:
+            headline += (f" {self.repeated} finding{'s' if self.repeated != 1 else ''} already reported "
+                         "in an earlier review of this pull request "
+                         f"{'are' if self.repeated != 1 else 'is'} not repeated.")
+        parts = [f"## AI Code Review\n{marker(self.event)}", headline]
         if self.summaries:
             lines = [f"- {code(path)}: {plain(summary)}" for path, summary in self.summaries[:MAX_LISTED_FILES]]
             parts.append("### Summary\n" + "\n".join(lines))
@@ -143,10 +207,12 @@ class ReviewPost:
 
     def check(self) -> tuple[str, str, str]:
         """(conclusion, title, summary) for the check run. Findings never fail the check."""
-        serious = sum(self.counts[s] for s in BLOCKING_SEVERITIES)
+        # Counts everything this review found, including what an earlier review
+        # already reported: the check describes the commit, not what is new.
+        serious = sum(self.all_counts[s] for s in BLOCKING_SEVERITIES)
         conclusion = "neutral" if serious else "success"
-        title = count_text(self.counts)
-        rows = "\n".join(f"| {s} | {self.counts[s]} |" for s in SEVERITIES)
+        title = count_text(self.all_counts)
+        rows = "\n".join(f"| {s} | {self.all_counts[s]} |" for s in SEVERITIES)
         summary = f"{title}\n\n| Severity | Findings |\n| --- | --- |\n{rows}"
         if self.not_reviewed:
             summary += f"\n\n{len(self.not_reviewed)} file(s) were not reviewed."
@@ -198,9 +264,10 @@ class GitHubPublisher:
         logger.info("Posted the review of %s#%s", event.repo, event.pr_number)
 
     def _publish(self, session: Session, event: WebhookEvent, changeset: Changeset, client: GitHubClient) -> Optional[str]:
-        post = ReviewPost(event, changeset)
+        already = frozenset(already_posted(session, event))
+        post = ReviewPost(event, changeset, already=already)
         if event.github_review_id is None:
-            review = self._existing_review(client, event) or self._create_review(client, event, changeset, post)
+            review = self._existing_review(client, event) or self._create_review(client, event, changeset, post, already)
             review_id = review.get("id")
             if not isinstance(review_id, int) or isinstance(review_id, bool):
                 raise GitHubError("GitHub returned no review id")
@@ -233,7 +300,8 @@ class GitHubPublisher:
         return None
 
     @staticmethod
-    def _create_review(client: GitHubClient, event: WebhookEvent, changeset: Changeset, post: ReviewPost) -> dict:
+    def _create_review(client: GitHubClient, event: WebhookEvent, changeset: Changeset, post: ReviewPost,
+                       already: frozenset = frozenset()) -> dict:
         try:
             return client.create_review(event.repo, event.pr_number, event.head_sha, post.body(), post.comments)
         except GitHubInvalidRequest:
@@ -243,7 +311,7 @@ class GitHubPublisher:
             # diff. Keep every finding by listing them in the body instead.
             logger.warning("GitHub refused the line comments for %s#%s. Posting them in the body.",
                            event.repo, event.pr_number)
-            fallback = ReviewPost(event, changeset, inline=False)
+            fallback = ReviewPost(event, changeset, inline=False, already=already)
             return client.create_review(event.repo, event.pr_number, event.head_sha, fallback.body(), [])
 
     @staticmethod

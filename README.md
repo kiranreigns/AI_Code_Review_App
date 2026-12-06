@@ -318,6 +318,19 @@ curl -H "X-API-Key: cra_..." http://127.0.0.1:8000/webhooks/github/events
 
 Event status is `received` (queued), `fetched` (files downloaded, review running or done) or `failed`. The review itself is the linked changeset: `GET /changesets/{changeset_id}`.
 
+**Later pushes are reviewed incrementally.** When a pull request gets new commits and its previous commit was reviewed in full, only the changes since that commit are reviewed. The event's `base_sha` shows the commit a review started from (`null` for a review of the whole pull request).
+
+| Situation | What is reviewed |
+| --- | --- |
+| First review of a pull request | The whole pull request |
+| New commits on top of a fully reviewed commit | Only the changes since that commit, in files that belong to the pull request |
+| Force-push or rebase (the old commit is no longer in the history, or no longer exists) | The whole pull request |
+| The previous review was partial, failed or cancelled | The whole pull request, so no file is left unreviewed |
+| The base branch was merged in | Files that only changed on the base branch are left out |
+| More than 300 files changed since the last review (GitHub's list may be cut short) | The whole pull request |
+
+**Findings aren't repeated.** Each finding has a fingerprint made from its file, its category and the code on its line (ignoring whitespace, so it survives the line moving). A finding whose fingerprint was already posted on the same pull request is left out of later reviews, and the review says how many were left out. The check run still counts them, because it describes the commit. The model's wording is not part of the fingerprint, since it differs from run to run. A finding about a whole file is identified by its title.
+
 **Posting the review to the pull request** (GitHub App only). When the review finishes, the worker posts it:
 
 - **One pull request review** on the reviewed commit. Its body has the finding counts and a summary per file. Each finding with a line is a comment on that line, and a finding with replacement code becomes a GitHub *suggestion* the author can apply with one click. Findings about a whole file, and any beyond the 50 most serious, are listed in the body.
@@ -330,6 +343,7 @@ Each event shows what happened in `review_status`: `posted`, `failed`, `skipped`
 | --- | --- |
 | GitHub is down or rate limiting | The job is retried with backoff. The review is not run again, only the posting |
 | A retry after the review was already posted | Nothing is posted twice. The posted review carries a hidden marker, so even a worker that crashed mid-way recognises it |
+| A finding's line is not in the pull request's diff (possible in an incremental review, whose context lines can lie outside it) | That finding is listed in the body with its file and line |
 | GitHub refuses the line comments (`422`) | The review is posted once more with every finding listed in the body |
 | The App lacks *Pull requests* write | `review_status` is `failed` with the reason. The review itself is still stored and readable through the API |
 | The App lacks *Checks* write | The review is posted, and `review_error` notes that the check run wasn't created |
@@ -453,7 +467,9 @@ TEST_DATABASE_URL=postgresql+psycopg2://postgres:test@localhost:55432/postgres u
 - **Import detection is a heuristic**, and a single hunk larger than the diff limit is truncated.
 - **A request body without a `Content-Length` header** (chunked upload) isn't stopped by the body limit, so put a reverse proxy with its own limit in front of a public deployment. The 50 KB per file and 500 KB total limits still apply once the body is parsed.
 - **Posting to pull requests has not been run against GitHub itself.** It is tested with a faked GitHub, like the rest of the App flow.
-- **Every push gets a full new review.** The whole pull request is reviewed again and posted as a new review, so earlier findings can repeat. Reviewing only the new commits is a later step.
+- **Fingerprints are approximate.** Two different problems of the same category on the same line of code count as one, so the second is not posted. A problem the model reports on a different line the next time is posted again.
+- **A finding that was fixed is not marked as resolved.** Its comment stays on the pull request until someone resolves it.
+- **Incremental reviews see less.** The model gets only the new changes, not the rest of the pull request, so it can miss a problem that needs both.
 - **A retried changeset isn't posted again.** If a partial review was posted and you retry its failed files through the API, the new results are stored but not added to the pull request.
 - **Only App installations get reviews posted.** A webhook on one repository with a personal token stores its reviews without posting them.
 - **The GitHub App flow has not been run against GitHub itself.** Signing, tokens and installation events are tested with a faked GitHub. `python main.py github check` is the first real test once you create the App.

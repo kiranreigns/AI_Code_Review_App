@@ -76,6 +76,10 @@ class ChangesetFile(Base):
   diff_text = Column(Text, nullable=False)
   # pending -> completed | failed | skipped
   status = Column(String, nullable=False, default='pending')
+  # For an incremental review diff_text holds only the changes since the last
+  # reviewed commit. This is the file's diff in the whole pull request, which is
+  # what decides where a comment may be placed. Null for a full review.
+  pr_diff_text = Column(Text)
   review_text = Column(Text)  # the whole review as Markdown
   summary = Column(Text)  # the review's summary on its own
   error = Column(Text)  # failure or skip reason
@@ -97,6 +101,9 @@ class ReviewFinding(Base):
   title = Column(String, nullable=False)
   body = Column(Text, nullable=False, default='')
   suggestion = Column(Text)  # replacement code for line..end_line
+  # Identifies "the same finding" across reviews of one pull request, so it
+  # isn't posted twice (see core/structured_review.fingerprint).
+  fingerprint = Column(String, index=True)
   file = relationship('ChangesetFile', back_populates='findings')
 
 
@@ -141,6 +148,8 @@ class WebhookEvent(Base):
   repo = Column(String, nullable=False, index=True)  # owner/name
   pr_number = Column(Integer)
   head_sha = Column(String)
+  # Set when only the changes since an earlier reviewed commit were reviewed. Null for a full review.
+  base_sha = Column(String)
   pr_title = Column(String)
   sender = Column(String)  # GitHub login of whoever triggered the event
   # received (queued) -> fetched (the files were downloaded) | failed. The review

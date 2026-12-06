@@ -8,7 +8,7 @@ from core.diff_parser import parse_diff
 from sqlalchemy import update
 
 from core.review_engine import skip_reason, split_into_chunks
-from core.structured_review import review_chunks
+from core.structured_review import fingerprint, review_chunks
 from db.models import Changeset, ChangesetFile, ReviewFinding
 from services.llm_client import MAX_DIFF_CHARS, LLMAuthError
 
@@ -127,7 +127,10 @@ def _review_file(llm, changeset: Changeset, f: ChangesetFile) -> bool:
         chunks = split_into_chunks(file_diff, MAX_DIFF_CHARS)
         result = review_chunks(llm, f.path, chunks, commit_message=changeset.commit_message)
         # Stored in the model's order. The ids keep that order.
-        f.findings = [ReviewFinding(**finding.model_dump()) for finding in result.findings]
+        f.findings = [
+            ReviewFinding(**finding.model_dump(), fingerprint=fingerprint(f.path, finding, f.diff_text))
+            for finding in result.findings
+        ]
         f.status, f.review_text, f.summary, f.error = "completed", result.text, result.summary or None, None
     except LLMAuthError as e:
         f.status, f.error = "failed", str(e)

@@ -6,6 +6,7 @@ files from GitHub (this module) and reviews them like any other changeset.
 
 import logging
 import os
+from dataclasses import dataclass, field
 from typing import Optional
 
 from pydantic import ValidationError
@@ -15,7 +16,12 @@ from core.changeset_validation import MAX_FILES, MAX_TOTAL_DIFF_BYTES, FileChang
 from core.changeset_review import PrepareFailed
 from db.models import Changeset, ChangesetFile, WebhookEvent
 from services.github_app import GitHubApp, build_app_from_env
-from services.github_client import DEFAULT_API_URL, GitHubClient, GitHubError
+from services.github_client import (
+    DEFAULT_API_URL,
+    MAX_COMPARE_FILES,
+    GitHubClient,
+    GitHubError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +79,69 @@ def describe_skips(skipped: list[tuple[str, str]]) -> Optional[str]:
     return f"{len(skipped)} file(s) not reviewed: {shown}{more}"[:MAX_NOTE_CHARS]
 
 
+@dataclass
+class Download:
+    items: list[dict]  # the files to review, as GitHub lists them
+    base_sha: Optional[str] = None  # set when items only cover the changes since this commit
+    # path -> the file's diff in the whole pull request (incremental reviews only)
+    pr_patches: dict[str, str] = field(default_factory=dict)
+
+
+def previous_reviewed_commit(session: Session, event: WebhookEvent) -> Optional[str]:
+    """
+    The last commit of this pull request that was reviewed in full, if any.
+
+    Only a completed review counts. After a partial or failed one some files
+    were never looked at, and reviewing just the newer changes would leave them
+    unreviewed for good.
+    """
+    previous = (
+        session.query(WebhookEvent)
+        .join(Changeset, Changeset.id == WebhookEvent.changeset_id)
+        .filter(
+            WebhookEvent.repo == event.repo,
+            WebhookEvent.pr_number == event.pr_number,
+            WebhookEvent.installation_id == event.installation_id,
+            WebhookEvent.id < event.id,
+            WebhookEvent.status == "fetched",
+            Changeset.status == "completed",
+        )
+        .order_by(WebhookEvent.id.desc())
+        .first()
+    )
+    if previous is None or not previous.head_sha or previous.head_sha == event.head_sha:
+        return None
+    return previous.head_sha
+
+
+def fetch_changes(client: GitHubClient, event: WebhookEvent, previous_sha: Optional[str]) -> Download:
+    """
+    What to review for this event: only the changes since the last reviewed
+    commit when that is possible, otherwise the whole pull request.
+
+    Incremental review needs the new commit to simply add to the old one. After a
+    force-push or rebase the old commit is no longer part of the pull request, so
+    the whole pull request is reviewed again. Changes that arrive by merging the
+    base branch are left out: only files that belong to the pull request count.
+    """
+    pr_files = client.pull_request_files(event.repo, event.pr_number)
+    if not previous_sha:
+        return Download(pr_files)
+    try:
+        comparison = client.compare(event.repo, previous_sha, event.head_sha)
+    except GitHubError:  # for example the old commit no longer exists. (A transient error is not a GitHubError.)
+        return Download(pr_files)
+    if comparison["status"] != "ahead" or len(comparison["files"]) >= MAX_COMPARE_FILES:
+        return Download(pr_files)
+
+    pr_patches = {
+        f["filename"]: f["patch"] if isinstance(f.get("patch"), str) else ""
+        for f in pr_files if isinstance(f.get("filename"), str)
+    }
+    changed = [f for f in comparison["files"] if f.get("filename") in pr_patches]
+    return Download(changed, base_sha=previous_sha, pr_patches=pr_patches)
+
+
 class GitHubPreparer:
     """
     Fills in a webhook changeset's files just before it is reviewed.
@@ -94,31 +163,33 @@ class GitHubPreparer:
         event = session.query(WebhookEvent).filter(WebhookEvent.changeset_id == changeset.id).one_or_none()
         if event is None or changeset.files:
             return
+        previous = previous_reviewed_commit(session, event)
         try:
-            items = self._download(session, event)
+            download = self._with_client(session, event, lambda client: fetch_changes(client, event, previous))
         except GitHubError as e:
             self._fail(session, event, str(e))
 
-        chosen, skipped = select_reviewable_files(items)
+        chosen, skipped = select_reviewable_files(download.items)
         for f in chosen:
-            changeset.files.append(ChangesetFile(path=f.path, diff_text=f.diff))
+            changeset.files.append(
+                ChangesetFile(path=f.path, diff_text=f.diff, pr_diff_text=download.pr_patches.get(f.path))
+            )
         notes = describe_skips(skipped)
         if not chosen:
-            notes = "No reviewable files. " + (notes or "The pull request has no changed files.")
-        event.status, event.error, event.notes = "fetched", None, notes
+            nothing = "Nothing new to review since the last reviewed commit." if download.base_sha \
+                else "The pull request has no changed files."
+            notes = "No reviewable files. " + (notes or nothing)
+        event.status, event.error, event.notes, event.base_sha = "fetched", None, notes, download.base_sha
         session.commit()
-        logger.info("Fetched %d file(s) for %s#%s (%d skipped)",
-                    len(chosen), event.repo, event.pr_number, len(skipped))
+        logger.info("Fetched %d file(s) for %s#%s (%d skipped%s)", len(chosen), event.repo, event.pr_number,
+                    len(skipped), f", since {download.base_sha[:7]}" if download.base_sha else "")
 
-    def _download(self, session: Session, event: WebhookEvent) -> list[dict]:
+    def _with_client(self, session: Session, event: WebhookEvent, action):
         installation = event.installation
         if installation is not None and self.app is not None:
-            return self.app.call(
-                installation.installation_id,
-                lambda client: client.pull_request_files(event.repo, event.pr_number),
-            )
+            return self.app.call(installation.installation_id, action)
         if self.client is not None:
-            return self.client.pull_request_files(event.repo, event.pr_number)
+            return action(self.client)
         if installation is not None:
             self._fail(session, event, "GITHUB_APP_ID and the App's private key are not set where the worker "
                                        "runs, so the pull request's files can't be downloaded")

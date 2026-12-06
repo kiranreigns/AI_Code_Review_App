@@ -11,6 +11,8 @@ MAX_PAGES = 30  # GitHub lists at most 3000 files for a pull request
 
 _OWNER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")  # GitHub's rules for user and org names
 _REPO_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
+_COMMIT = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+MAX_COMPARE_FILES = 300  # GitHub lists no more than this for a comparison
 
 
 def is_valid_repo_name(full_name) -> bool:
@@ -125,6 +127,29 @@ class GitHubClient:
             if len(items) < FILES_PER_PAGE:
                 break
         return files
+
+    def compare(self, repo: str, base: str, head: str) -> dict:
+        """
+        What changed between two commits: {"status": ..., "files": [...]}.
+
+        status is "ahead" when head simply adds commits on top of base. After a
+        force-push or rebase it is "diverged" (or "behind"), and the files then
+        describe something other than "what was pushed since base".
+
+        GitHub lists at most MAX_COMPARE_FILES files. A full list may be cut short.
+        """
+        if not is_valid_repo_name(repo):
+            raise GitHubError("invalid repository name")
+        if not (_COMMIT.match(base or "") and _COMMIT.match(head or "")):
+            raise GitHubError("invalid commit id")
+        data = self._get_json(f"/repos/{repo}/compare/{base}...{head}", params={"per_page": 1, "page": 1})
+        if not isinstance(data, dict):
+            raise GitHubError("GitHub returned an unexpected answer")
+        files = data.get("files")
+        return {
+            "status": data.get("status") if isinstance(data.get("status"), str) else "",
+            "files": [f for f in files if isinstance(f, dict)] if isinstance(files, list) else [],
+        }
 
     def list_reviews(self, repo: str, number: int, max_pages: int = 3) -> list[dict]:
         """The pull request's reviews, oldest first (up to max_pages pages of 100)."""
