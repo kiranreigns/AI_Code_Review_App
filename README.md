@@ -40,9 +40,33 @@ DATABASE_URL=sqlite:///codebase.db   # default. Any SQLAlchemy URL works, for ex
 OPENAI_MODEL=...                     # overrides the default model
 MAX_ACTIVE_PER_KEY=10                # unfinished changesets one API key may have at once
 EMBEDDED_WORKER=false                # true runs a worker inside the API process (development)
+SCAN_ROOTS=/home/me/repos            # directories POST /scan may scan (absolute, separated like PATH). Unset disables it
 ```
 
 The default model name is set in `services/llm_client.py`. If your account doesn't have it, set `OPENAI_MODEL`.
+
+## Database migrations
+
+The schema is managed with [Alembic](https://alembic.sqlalchemy.org/). Tables are never created implicitly, so set up or update a database with:
+
+```bash
+python main.py db upgrade     # apply pending migrations (creates the tables on a new database)
+python main.py db current     # is the schema up to date? (exit code 1 if not)
+```
+
+- `scan` and `api-key create` run `db upgrade` for you, so a first run on a new machine just works.
+- The **API and the workers refuse to start** on a database that isn't up to date, and tell you to run `db upgrade`. In production, run `db upgrade` once as a deploy step, before starting them.
+- **Databases created before migrations existed** are adopted by `db upgrade`: it creates only the missing tables and keeps your data. It also fixes an older `changesets` table that lacks `api_key_id`.
+- `scan --reset` deletes all data and rebuilds the tables from the migrations.
+
+**Changing the models** (for developers):
+
+```bash
+uv run alembic revision --autogenerate -m "describe the change"   # then read the generated file
+python main.py db upgrade
+```
+
+Always read the generated migration, since autogenerate can miss things such as renames. A test fails if the models and migrations disagree, so a forgotten migration is caught. `uv run alembic check` does the same from the command line.
 
 ## Command line
 
@@ -59,7 +83,7 @@ python main.py review COMMIT --format markdown -o review.md
 python main.py review COMMIT --refresh      # ignore stored reviews and call the model again
 ```
 
-- `scan --reset` deletes all stored data first. Without it, existing data is kept.
+- `scan --reset` deletes all stored data first (and rebuilds the tables). Without it, existing data is kept.
 - `--max-files` caps how many files are sent to the model in one run, which limits cost.
 - The exit code is `1` if any file failed or the run stopped early, and `2` for bad arguments.
 
@@ -109,12 +133,34 @@ curl -H "X-API-Key: cra_..." http://127.0.0.1:8000/changesets/1
 | --- | --- |
 | `POST /changesets` | Validate and store a changeset, queue its review, return `202` with a `Location` header |
 | `GET /changesets/{id}` | Status and per-file reviews. `404` if it isn't yours |
-| `GET /changesets` | Your changesets, newest first (`limit` 1-100, `offset`) |
+| `GET /changesets` | Your changesets, newest first by creation date. Filters: `status`, `limit` (default 10, max 100), `offset`. The `X-Total-Count` header gives the number matching the filter |
+| `POST /changesets/{id}/cancel` | Stop an unfinished changeset |
+| `POST /changesets/{id}/retry` | Review the failed files again (failed or partial changesets only) |
+| `DELETE /changesets/{id}` | Delete a finished changeset with its files and reviews |
+| `POST /scan` | Count the code files in a directory on the server. Body: `{"repo_path": "/abs/path"}`. Disabled unless `SCAN_ROOTS` is set |
 | `GET /health` | Liveness check (no key needed) |
 
 Each entry in `files` is the diff for **one** file. A request is rejected with `422` if a diff is empty, malformed or covers several files, if paths repeat, or if there are more than 50 files. It gets `429` if the key already has too many unfinished changesets.
 
-**Changeset status:** `pending` → `running` → `completed`, `partial` (some files failed) or `failed`. Each file is `pending`, `completed`, `failed` or `skipped` (binary or deleted files).
+**Changeset status:** `pending` → `running` → `completed`, `partial` (some files failed), `failed` or `cancelled`. Each file is `pending`, `completed`, `failed` or `skipped` (binary or deleted files, or cancelled before it was reviewed).
+
+**Managing changesets**
+- **Cancel** marks the files not yet reviewed as `skipped`. A file the worker is reviewing at that moment still finishes and keeps its review. Cancelling twice is fine. A finished changeset can't be cancelled (`409`). Cancelled changesets no longer count toward your limit on unfinished ones.
+- **Retry** resets only the failed files and queues the changeset again, so files that already have a review are not sent to the model again. It returns `202`, and it is refused with `409` for a changeset that isn't failed or partial, and with `429` if you're at your limit.
+- **Delete** needs the changeset to be finished. Cancel an unfinished one first, and if a worker is still stopping you get `409`, so try again shortly.
+- All three return `404` for changesets that belong to another key.
+
+### Scanning a directory
+
+`POST /scan` returns how many code files the scanner processed, and stores nothing:
+
+```bash
+curl -X POST http://127.0.0.1:8000/scan -H "X-API-Key: cra_..." -H "content-type: application/json" \
+  -d '{"repo_path": "/home/me/repos/my-project"}'
+# {"repo_path": "/home/me/repos/my-project", "files_processed": 42}
+```
+
+Because the caller supplies a path on the **server's** filesystem, the endpoint is off unless you set `SCAN_ROOTS`, and it only scans directories inside those roots. Paths are resolved first, so `..` and symlinks can't escape a root. A path outside the roots gets `403` whether or not it exists, so the endpoint can't be used to explore the filesystem. A missing directory gets `404`, a file instead of a directory gets `400`, and any unexpected failure gets a generic `500` with the details in the server log only. Roots must be absolute paths, and the app refuses to start if one isn't.
 
 ### Workers and the queue
 
@@ -152,7 +198,10 @@ Each entry in `files` is the diff for **one** file. A request is rejected with `
 ├── db/
 │   ├── models.py             # all tables
 │   ├── database.py           # engine, sessions, init_db, reset_db
+│   ├── migrate.py            # run and check migrations from the app
 │   └── db_setup.py           # sample data for testing file sync
+├── migrations/               # Alembic environment and versions/
+├── alembic.ini
 ├── services/
 │   ├── openai_setup.py       # builds the OpenAI client from the environment
 │   ├── llm_client.py         # LLMClient: prompt, retries, backoff, error types
@@ -190,7 +239,8 @@ The suite uses a fake model, so it makes no API calls.
 
 ## Known limitations
 
-- **No migrations.** Tables are created with `create_all`, which doesn't change existing tables. After a model change, a database created earlier needs the affected tables dropped or recreated (`scan --reset` wipes everything). Alembic is the planned fix.
+- **Migrations adopt old databases only approximately.** The baseline migration creates missing tables and repairs one known older shape, but it doesn't compare the columns of tables that already exist. A database that drifted in some other way needs a manual fix.
+- **Run `db upgrade` once per deploy.** Migrations don't take a lock, so two processes upgrading the same Postgres database at once can collide. SQLite can't roll back a half-finished schema change, so back up the file before upgrading anything that matters.
 - **One database for all repositories.** File paths from different repositories can collide.
 - **API submissions have no repository**, so they get no history or surrounding code.
 - **API keys are basic.** They don't expire, have no scopes and no admin role. There is a per-key cap on unfinished changesets but no full rate limiter.

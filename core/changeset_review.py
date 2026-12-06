@@ -6,12 +6,14 @@ from typing import Callable, Optional
 
 from core.diff_parser import parse_diff
 from core.review_engine import skip_reason, split_into_chunks
+from sqlalchemy import update
+
 from db.models import Changeset, ChangesetFile
 from services.llm_client import MAX_DIFF_CHARS, LLMAuthError
 
 logger = logging.getLogger(__name__)
 
-TERMINAL_STATUSES = ("completed", "partial", "failed")
+TERMINAL_STATUSES = ("completed", "partial", "failed", "cancelled")
 
 
 class LeaseLost(Exception):
@@ -41,8 +43,17 @@ def run_changeset_review(
         changeset = session.get(Changeset, changeset_id)
         if changeset is None or changeset.status in TERMINAL_STATUSES:
             return
-        changeset.status = "running"
+        # Conditional, so a cancel that lands between the read above and this
+        # write is not undone. "running" is allowed too: that is a rerun after a crash.
+        started = session.execute(
+            update(Changeset)
+            .where(Changeset.id == changeset_id, Changeset.status.in_(("pending", "running")))
+            .values(status="running")
+        ).rowcount
         session.commit()
+        if not started:
+            return
+        session.refresh(changeset)
 
         try:
             llm = llm_factory()
@@ -54,7 +65,10 @@ def run_changeset_review(
         auth_error = False
         for f in changeset.files:
             if f.status != "pending":
-                continue  # already reviewed before a crash
+                # Reviewed before a crash, or skipped because the changeset was
+                # cancelled. Each commit below reloads these from the database,
+                # so a cancel that arrives mid-run is seen at the next file.
+                continue
             if heartbeat is not None and not heartbeat():
                 raise LeaseLost(f"lost the lease on changeset {changeset_id}")
             if auth_error:
@@ -95,24 +109,36 @@ def _review_file(llm, changeset: Changeset, f: ChangesetFile) -> bool:
     return False
 
 
+def _set_final_status(session, changeset: Changeset, status: str, error: Optional[str]) -> None:
+    """
+    Record the outcome, but only while the changeset is still running.
+
+    A cancel request can arrive at any moment, including just as the last file
+    finishes. The condition keeps a late "completed" from overwriting "cancelled".
+    """
+    session.execute(
+        update(Changeset)
+        .where(Changeset.id == changeset.id, Changeset.status == "running")
+        .values(status=status, error=error, completed_at=datetime.now())
+    )
+    session.commit()
+
+
 def _finish(session, changeset: Changeset, error: Optional[str]) -> None:
     failed = sum(f.status == "failed" for f in changeset.files)
     done = sum(f.status == "completed" for f in changeset.files)
     if failed == 0:
-        changeset.status = "completed"
+        status = "completed"
     elif done > 0:
-        changeset.status = "partial"
+        status = "partial"
     else:
-        changeset.status = "failed"
-    changeset.error = error
-    changeset.completed_at = datetime.now()
-    session.commit()
+        status = "failed"
+    _set_final_status(session, changeset, status, error)
 
 
 def _fail_all(session, changeset: Changeset, error: str) -> None:
     for f in changeset.files:
         if f.status == "pending":
             f.status, f.error = "failed", error
-    changeset.status, changeset.error = "failed", error
-    changeset.completed_at = datetime.now()
     session.commit()
+    _set_final_status(session, changeset, "failed", error)

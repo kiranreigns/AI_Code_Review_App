@@ -5,6 +5,7 @@
     python main.py review --last N [--workers N] [--max-files N]
     python main.py api-key create NAME | list | revoke ID
     python main.py worker [--once] [--poll-interval S]
+    python main.py db upgrade | current
 
 Reviews are stored, so repeating a review of unchanged input makes no API
 call. Use --refresh to regenerate.
@@ -27,7 +28,8 @@ from core.review_engine import (
     format_review,
     format_review_markdown,
 )
-from db.database import get_session, init_db, reset_db
+from db import migrate
+from db.database import engine, get_session, init_db, reset_db
 from core.worker import Worker
 from db.models import ApiKey, CodeFile, Commit, FileCommit
 from services.llm_client import LLMClient, LLMError
@@ -174,7 +176,11 @@ def cmd_worker(args) -> int:
         return 1
     from services.review_generator import get_default_client
 
-    init_db()
+    try:
+        migrate.require_current(engine)  # workers never change the schema themselves
+    except migrate.SchemaOutOfDate as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
     try:
         worker = Worker(
             get_session, get_default_client,
@@ -193,6 +199,21 @@ def cmd_worker(args) -> int:
     print(f"Worker {worker.worker_id} running. Press Ctrl+C to stop.", file=sys.stderr)
     worker.run_forever()
     return 0
+
+
+def cmd_db(args) -> int:
+    if args.action == "upgrade":
+        migrate.upgrade(engine)
+        print(f"Database is at revision {migrate.current_revision(engine)}.")
+        return 0
+    current, head = migrate.current_revision(engine), migrate.head_revision()
+    print(f"Database revision: {current or 'none (never migrated)'}")
+    print(f"Latest revision:   {head}")
+    if current == head:
+        print("Up to date.")
+        return 0
+    print("Needs an upgrade: python main.py db upgrade")
+    return 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -235,6 +256,12 @@ def build_parser() -> argparse.ArgumentParser:
     worker.add_argument("--lease-seconds", type=float, default=600, metavar="S",
                         help="How long a job stays claimed without a heartbeat (default: 600)")
     worker.set_defaults(func=cmd_worker)
+
+    db = sub.add_parser("db", help="Manage the database schema (migrations)")
+    db_sub = db.add_subparsers(dest="action", required=True)
+    db_sub.add_parser("upgrade", help="Apply all pending migrations")
+    db_sub.add_parser("current", help="Show whether the schema is up to date")
+    db.set_defaults(func=cmd_db)
     return parser
 
 

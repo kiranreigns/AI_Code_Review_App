@@ -9,12 +9,13 @@ import logging
 import os
 import threading
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
 
-from api.routes import changesets
+from api.routes import changesets, scan
 from core.worker import Worker
-from db.models import Base
+from db.migrate import require_current
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +25,24 @@ DEFAULT_MAX_ACTIVE_PER_KEY = 10
 def _default_llm_factory():
     from services.review_generator import get_default_client
     return get_default_client()
+
+
+def _default_scan_function(path: str) -> int:
+    from core.scanner import RepositoryScanner
+    return len(RepositoryScanner().scan_repository(path))
+
+
+def _normalize_root(raw) -> Path:
+    """Resolve a scan root. It must be absolute, so a typo can't silently mean "here"."""
+    path = Path(str(raw).strip()).expanduser()
+    if not path.is_absolute():
+        raise ValueError(f"scan root must be an absolute path, got {str(raw)!r}")
+    return path.resolve()
+
+
+def _scan_roots_from_env() -> list[Path]:
+    """SCAN_ROOTS is a list of directories separated like PATH (':' on macOS and Linux)."""
+    return [_normalize_root(p) for p in os.getenv("SCAN_ROOTS", "").split(os.pathsep) if p.strip()]
 
 
 def _env_flag(name: str) -> bool:
@@ -36,6 +55,9 @@ def create_app(
     embedded_worker=None,
     max_active_per_key=None,
     worker_poll_interval=1.0,
+    verify_schema=False,
+    scan_roots=None,
+    scan_function=None,
 ) -> FastAPI:
     """
     Build the app.
@@ -50,6 +72,13 @@ def create_app(
             separate worker processes instead.
         max_active_per_key: Unfinished changesets one key may have at once.
             Defaults to $MAX_ACTIVE_PER_KEY, then 10.
+        verify_schema: Refuse to start unless the database has been migrated to the
+            latest revision (python main.py db upgrade). Tables are never created
+            implicitly. The module-level ``app`` turns this on.
+        scan_roots: Directories POST /scan may scan. Defaults to $SCAN_ROOTS. With none
+            the endpoint is disabled.
+        scan_function: Callable taking a directory and returning the number of files
+            processed. Defaults to the repository scanner.
     """
     if session_factory is None:
         from db.database import SessionLocal
@@ -62,7 +91,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        Base.metadata.create_all(bind=session_factory.kw["bind"])
+        if verify_schema:
+            require_current(session_factory.kw["bind"])
         worker = thread = None
         if embedded_worker:
             worker = Worker(session_factory, llm_factory, poll_interval=worker_poll_interval)
@@ -77,7 +107,12 @@ def create_app(
     app = FastAPI(title="AI Code Review API", version="0.2.0", lifespan=lifespan)
     app.state.session_factory = session_factory
     app.state.max_active_per_key = max_active_per_key
+    app.state.scan_roots = (
+        _scan_roots_from_env() if scan_roots is None else [_normalize_root(r) for r in scan_roots]
+    )
+    app.state.scan_function = scan_function or _default_scan_function
     app.include_router(changesets.router)
+    app.include_router(scan.router)
 
     @app.get("/", include_in_schema=False)
     def root():
@@ -90,4 +125,4 @@ def create_app(
     return app
 
 
-app = create_app()
+app = create_app(verify_schema=True)

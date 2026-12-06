@@ -1,11 +1,13 @@
 """Pydantic models for request validation and response shapes."""
 
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from core.diff_parser import parse_diff
+
+ChangesetStatus = Literal["pending", "running", "completed", "partial", "failed", "cancelled"]
 
 MAX_FILES = 50
 MAX_DIFF_CHARS = 200_000
