@@ -53,6 +53,8 @@ class Changeset(Base):
   """A set of file diffs submitted through the API for review."""
   __tablename__ = 'changesets'
   id = Column(Integer, primary_key=True)
+  title = Column(String)
+  author = Column(String)  # email of the person who wrote the change (not the API key owner)
   commit_message = Column(Text)
   # pending -> running -> completed | partial | failed
   status = Column(String, nullable=False, default='pending', index=True)

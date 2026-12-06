@@ -40,6 +40,7 @@ DATABASE_URL=sqlite:///codebase.db   # default. Any SQLAlchemy URL works, for ex
 OPENAI_MODEL=...                     # overrides the default model
 MAX_ACTIVE_PER_KEY=10                # unfinished changesets one API key may have at once
 EMBEDDED_WORKER=false                # true runs a worker inside the API process (development)
+MAX_REQUEST_BYTES=2097152            # requests declaring a larger body get 413 (default 2 MiB)
 SCAN_ROOTS=/home/me/repos            # directories POST /scan may scan (absolute, separated like PATH). Unset disables it
 ```
 
@@ -121,8 +122,10 @@ Interactive docs are at http://127.0.0.1:8000/docs. Use the **Authorize** button
 curl -X POST http://127.0.0.1:8000/changesets \
   -H "X-API-Key: cra_..." -H "content-type: application/json" \
   -d '{
-        "commit_message": "Fix off-by-one in pager",
-        "files": [{"path": "pager.py", "diff": "@@ -1,2 +1,3 @@\n a\n+b\n c\n"}]
+        "title": "Fix off-by-one in pager",
+        "author": "dev@example.com",
+        "commit_message": "Pager showed one row too many on the last page",
+        "files": [{"path": "src/pager.py", "diff": "@@ -1,2 +1,3 @@\n a\n+b\n c\n"}]
       }'
 # 202 {"id": 1, "status": "pending", "file_count": 1, "status_url": ".../changesets/1"}
 
@@ -140,7 +143,23 @@ curl -H "X-API-Key: cra_..." http://127.0.0.1:8000/changesets/1
 | `POST /scan` | Count the code files in a directory on the server. Body: `{"repo_path": "/abs/path"}`. Disabled unless `SCAN_ROOTS` is set |
 | `GET /health` | Liveness check (no key needed) |
 
-Each entry in `files` is the diff for **one** file. A request is rejected with `422` if a diff is empty, malformed or covers several files, if paths repeat, or if there are more than 50 files. It gets `429` if the key already has too many unfinished changesets.
+Each entry in `files` is the diff for **one** file.
+
+**Validation.** Anything that breaks these rules is refused with `422` before anything is stored. The error says which field and why, and never repeats what you sent.
+
+| Field | Rule |
+| --- | --- |
+| `title` | Optional. Not blank, at most 200 characters (surrounding spaces are trimmed first) |
+| `author` | Optional. A plain email address such as `dev@example.com`. Names like `Dev <dev@example.com>` are refused |
+| `commit_message` | Optional, at most 10,000 characters |
+| `files` | 1 to 50 entries, with no repeated paths |
+| `files[].path` | Relative, forward slashes only, at most 500 characters. No `..` or `.` segments, no leading `/` or drive letter, no empty segments (`a//b`), no backslashes, no control characters such as newlines |
+| `files[].diff` | At most **50 KB** (measured in bytes), a valid diff for exactly one file, valid UTF-8 text with no null bytes |
+| Whole request | The diffs together at most 500 KB. A body declared larger than `MAX_REQUEST_BYTES` gets `413` before it is read |
+
+The path is never used to open a file. The rules keep `..`, absolute paths and newlines out of the database and out of the review prompt.
+
+**Database errors.** Every write runs in a transaction that is rolled back if anything fails, so nothing half-written is kept. A constraint violation returns `409`. A database that is down or busy returns `503` with `Retry-After`. Any other database error returns a generic `500`. Details go to the server log, never to the caller.
 
 **Changeset status:** `pending` → `running` → `completed`, `partial` (some files failed), `failed` or `cancelled`. Each file is `pending`, `completed`, `failed` or `skipped` (binary or deleted files, or cancelled before it was reviewed).
 
@@ -223,7 +242,7 @@ Because the caller supplies a path on the **server's** filesystem, the endpoint 
 | `file_commits` | One file's diff in one commit (unique per file and commit) |
 | `reviews` | Latest review for a file change, with the `input_hash` that produced it |
 | `api_keys` | Key hash, name, prefix, last-used and revoked times. Never the key itself |
-| `changesets` | Submitted changesets: status, commit message, owning key |
+| `changesets` | Submitted changesets: status, title, author, commit message, owning key |
 | `changeset_files` | One submitted file: its diff, status, review text or error |
 | `jobs` | Queue: status, attempts, lease owner and expiry, retry time, last error |
 
@@ -247,6 +266,7 @@ The suite uses a fake model, so it makes no API calls.
 - **SQLite with several workers.** Concurrent writers can hit lock errors. Use Postgres for more than one worker.
 - **Surrounding code** is only included for a file's latest stored change, because the database stores current file content, not the content at each commit.
 - **Import detection is a heuristic**, and a single hunk larger than the diff limit is truncated.
+- **A request body without a `Content-Length` header** (chunked upload) isn't stopped by the body limit, so put a reverse proxy with its own limit in front of a public deployment. The 50 KB per file and 500 KB total limits still apply once the body is parsed.
 - `commit_file_linker.link_commit_to_files` returns inside its loop, so it only checks the first change.
 - `review` needs `OPENAI_API_KEY` even when every review is already stored.
 - Review quality, the default 4000-character context budget and the default of 4 workers have not been tuned on real data.

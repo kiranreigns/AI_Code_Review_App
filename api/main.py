@@ -11,7 +11,10 @@ import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from api.routes import changesets, scan
 from core.worker import Worker
@@ -20,6 +23,7 @@ from db.migrate import require_current
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_ACTIVE_PER_KEY = 10
+DEFAULT_MAX_REQUEST_BYTES = 2 * 1024 * 1024
 
 
 def _default_llm_factory():
@@ -58,6 +62,7 @@ def create_app(
     verify_schema=False,
     scan_roots=None,
     scan_function=None,
+    max_request_bytes=None,
 ) -> FastAPI:
     """
     Build the app.
@@ -79,6 +84,8 @@ def create_app(
             the endpoint is disabled.
         scan_function: Callable taking a directory and returning the number of files
             processed. Defaults to the repository scanner.
+        max_request_bytes: Requests declaring a larger body are refused with 413 before
+            the body is read. Defaults to $MAX_REQUEST_BYTES, then 2 MiB.
     """
     if session_factory is None:
         from db.database import SessionLocal
@@ -87,6 +94,8 @@ def create_app(
         embedded_worker = _env_flag("EMBEDDED_WORKER")
     if max_active_per_key is None:
         max_active_per_key = int(os.getenv("MAX_ACTIVE_PER_KEY", DEFAULT_MAX_ACTIVE_PER_KEY))
+    if max_request_bytes is None:
+        max_request_bytes = int(os.getenv("MAX_REQUEST_BYTES", DEFAULT_MAX_REQUEST_BYTES))
     llm_factory = llm_factory or _default_llm_factory
 
     @asynccontextmanager
@@ -113,6 +122,44 @@ def create_app(
     app.state.scan_function = scan_function or _default_scan_function
     app.include_router(changesets.router)
     app.include_router(scan.router)
+
+    @app.middleware("http")
+    async def limit_request_size(request: Request, call_next):
+        declared = request.headers.get("content-length")
+        if declared is not None:
+            try:
+                too_big = int(declared) > max_request_bytes
+            except ValueError:
+                return JSONResponse({"detail": "Invalid Content-Length header"}, status_code=400)
+            if too_big:
+                return JSONResponse(
+                    {"detail": f"Request body too large (the limit is {max_request_bytes} bytes)"},
+                    status_code=413,
+                )
+        return await call_next(request)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request: Request, exc: RequestValidationError):
+        # FastAPI's default answer includes the rejected input. For this API that can be
+        # a 50 KB diff sent straight back, or text that can't even be encoded in a
+        # response. Say where and why, never what was sent.
+        errors = [{"type": e["type"], "loc": list(e["loc"]), "msg": e["msg"]} for e in exc.errors()]
+        return JSONResponse({"detail": errors}, status_code=422)
+
+    @app.exception_handler(OperationalError)
+    async def database_unavailable(request: Request, exc: OperationalError):
+        logger.error("Database unavailable: %s", exc)
+        return JSONResponse(
+            {"detail": "The database is temporarily unavailable. Try again shortly."},
+            status_code=503,
+            headers={"Retry-After": "5"},
+        )
+
+    @app.exception_handler(SQLAlchemyError)
+    async def database_error(request: Request, exc: SQLAlchemyError):
+        # Details go to the log. The caller only learns that it was a database problem.
+        logger.exception("Database error", exc_info=exc)
+        return JSONResponse({"detail": "Database error"}, status_code=500)
 
     @app.get("/", include_in_schema=False)
     def root():
