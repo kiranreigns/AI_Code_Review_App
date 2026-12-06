@@ -15,6 +15,7 @@ Reviews code changes with an OpenAI model. It can work from a git repository (sc
 - **HTTP API**: submit a set of file diffs, get a `202` straight away, and fetch the reviews when they are ready.
 - **API keys**: every API route needs a key. Each key sees only its own changesets.
 - **Durable job queue**: submitted reviews run in separate worker processes. Queued work survives restarts, and a job whose worker crashes is picked up by another worker.
+- **GitHub webhooks**: opening or pushing to a pull request queues a review of its changed files automatically.
 
 ## Requirements
 
@@ -42,6 +43,13 @@ MAX_ACTIVE_PER_KEY=10                # unfinished changesets one API key may hav
 EMBEDDED_WORKER=false                # true runs a worker inside the API process (development)
 MAX_REQUEST_BYTES=2097152            # requests declaring a larger body get 413 (default 2 MiB)
 SCAN_ROOTS=/home/me/repos            # directories POST /scan may scan (absolute, separated like PATH). Unset disables it
+
+# GitHub webhooks (see "GitHub webhooks" below). Unset GITHUB_WEBHOOK_SECRET disables the endpoint
+GITHUB_WEBHOOK_SECRET=...            # the secret entered in GitHub, at least 16 characters
+WEBHOOK_API_KEY_ID=1                 # id of the API key that owns webhook reviews (from api-key list)
+GITHUB_TOKEN=github_pat_...          # used by workers to download pull request files
+GITHUB_ALLOWED_REPOS=me/repo,acme/*  # optional allow list. Unset accepts any repository
+GITHUB_API_URL=https://api.github.com  # change only for GitHub Enterprise
 ```
 
 The default model name is set in `services/llm_client.py`. If your account doesn't have it, set `OPENAI_MODEL`.
@@ -141,6 +149,8 @@ curl -H "X-API-Key: cra_..." http://127.0.0.1:8000/changesets/1
 | `POST /changesets/{id}/retry` | Review the failed files again (failed or partial changesets only) |
 | `DELETE /changesets/{id}` | Delete a finished changeset with its files and reviews |
 | `POST /scan` | Count the code files in a directory on the server. Body: `{"repo_path": "/abs/path"}`. Disabled unless `SCAN_ROOTS` is set |
+| `POST /webhooks/github` | Receives GitHub deliveries. Authenticated by the signature, not an API key |
+| `GET /webhooks/github/events` | Webhook deliveries recorded for your key, newest first. `limit` (default 10, max 100), `offset` |
 | `GET /health` | Liveness check (no key needed) |
 
 Each entry in `files` is the diff for **one** file.
@@ -181,6 +191,47 @@ curl -X POST http://127.0.0.1:8000/scan -H "X-API-Key: cra_..." -H "content-type
 
 Because the caller supplies a path on the **server's** filesystem, the endpoint is off unless you set `SCAN_ROOTS`, and it only scans directories inside those roots. Paths are resolved first, so `..` and symlinks can't escape a root. A path outside the roots gets `403` whether or not it exists, so the endpoint can't be used to explore the filesystem. A missing directory gets `404`, a file instead of a directory gets `400`, and any unexpected failure gets a generic `500` with the details in the server log only. Roots must be absolute paths, and the app refuses to start if one isn't.
 
+### GitHub webhooks
+
+Pull requests can be reviewed automatically: GitHub calls the API when a pull request is opened, reopened, marked ready for review, or gets new commits, and a worker downloads the changed files and reviews them like any other changeset.
+
+**Set up**
+
+1. Create an API key to own the webhook reviews (`python main.py api-key create github`), find its id with `api-key list`, and set `WEBHOOK_API_KEY_ID`. Use that key to read the reviews.
+2. Pick a random secret (for example `python -c "import secrets; print(secrets.token_hex(32))"`) and set `GITHUB_WEBHOOK_SECRET`.
+3. Create a GitHub token that can read the repositories' contents and pull requests (a fine-grained token with read-only "Contents" and "Pull requests"), and set `GITHUB_TOKEN` where the **workers** run.
+4. In the repository on GitHub, go to **Settings → Webhooks → Add webhook**:
+   - Payload URL: `https://your-server/webhooks/github`
+   - Content type: `application/json`
+   - Secret: the same value as `GITHUB_WEBHOOK_SECRET`
+   - Events: "Let me select individual events" → **Pull requests**
+5. GitHub sends a `ping` straight away. The **Recent Deliveries** tab should show `200` with `{"status": "pong"}`.
+
+For local testing, expose the API with a tunnel such as `ngrok http 8000` or `smee.io` and use its URL as the payload URL.
+
+**What happens to a delivery**
+
+| Delivery | Response |
+| --- | --- |
+| Missing or wrong `X-Hub-Signature-256` | `401`. Checked first, on the raw body, before anything is parsed |
+| `ping` | `200 {"status": "pong"}` |
+| Other events, other actions, draft pull requests, repositories not in `GITHUB_ALLOWED_REPOS` | `200 {"status": "ignored", "reason": ...}` |
+| A delivery GitHub already sent (same `X-GitHub-Delivery`), or a commit that is already reviewed or being reviewed | `200 {"status": "duplicate", ...}` |
+| A pull request to review | `202 {"status": "queued", "event_id": ..., "changeset_id": ...}` |
+| Malformed payload or missing delivery id | `400` |
+| Webhook not configured, or the owner key is missing or revoked | `503`, so GitHub shows the delivery as failed and you can redeliver it once fixed |
+
+Ignored and duplicate deliveries get `200` on purpose: GitHub treats other codes as failures.
+
+The webhook answers quickly and stores no files. A worker then downloads the pull request's files from the GitHub API and reviews them. Files that can't be reviewed (binary, a diff GitHub didn't include, a file over 50 KB, or beyond the 50-file or 500 KB limits) are skipped and listed in the event's `notes`. If GitHub is down or rate-limits the worker, the job is retried with backoff. If the token is missing or wrong, or the pull request is gone, the changeset fails with the reason in the event's `error`.
+
+```bash
+curl -H "X-API-Key: cra_..." http://127.0.0.1:8000/webhooks/github/events
+# [{"id": 3, "repo": "me/repo", "pr_number": 12, "head_sha": "...", "status": "fetched", "changeset_id": 7, ...}]
+```
+
+Event status is `received` (queued), `fetched` (files downloaded, review running or done) or `failed`. The review itself is the linked changeset: `GET /changesets/{changeset_id}`.
+
 ### Workers and the queue
 
 - A worker claims the oldest job and keeps a lease on it, renewing the lease between files.
@@ -199,7 +250,8 @@ Because the caller supplies a path on the **server's** filesystem, the endpoint 
 │   ├── auth.py               # X-API-Key dependency
 │   ├── deps.py               # per-request database session
 │   ├── schemas.py            # Pydantic request/response models and validation
-│   └── routes/changesets.py  # submit, fetch and list changesets
+│   ├── limits.py             # per-key cap on unfinished changesets
+│   └── routes/               # changesets, scan, webhooks
 ├── core/
 │   ├── scanner.py            # RepositoryScanner: finds and reads code files
 │   ├── storage.py            # store files and per-file diffs
@@ -211,6 +263,8 @@ Because the caller supplies a path on the **server's** filesystem, the endpoint 
 │   ├── review_engine.py      # batching, parallel workers, cost cap, failure guards
 │   ├── review_store.py       # stored reviews keyed by an input hash
 │   ├── changeset_review.py   # reviews one API changeset (run by workers)
+│   ├── changeset_validation.py  # rules for submitted file paths and diffs
+│   ├── github_pipeline.py    # downloads a pull request's files before its review
 │   ├── job_queue.py          # durable database-backed queue with leases
 │   ├── worker.py             # worker loop
 │   └── api_keys.py           # create, revoke and check API keys
@@ -224,7 +278,9 @@ Because the caller supplies a path on the **server's** filesystem, the endpoint 
 ├── services/
 │   ├── openai_setup.py       # builds the OpenAI client from the environment
 │   ├── llm_client.py         # LLMClient: prompt, retries, backoff, error types
-│   └── review_generator.py   # shared default client
+│   ├── review_generator.py   # shared default client
+│   ├── github_client.py      # GitHub REST client (pull request files)
+│   └── github_webhook.py     # signature check and payload models
 ├── git_extractor.py          # GitHistoryExtractor
 ├── commit_file_linker.py     # link commits to their file changes
 ├── cli.py / main.py          # command line entry point
@@ -245,6 +301,7 @@ Because the caller supplies a path on the **server's** filesystem, the endpoint 
 | `changesets` | Submitted changesets: status, title, author, commit message, owning key |
 | `changeset_files` | One submitted file: its diff, status, review text or error |
 | `jobs` | Queue: status, attempts, lease owner and expiry, retry time, last error |
+| `webhook_events` | One GitHub delivery: delivery id (unique), repository, pull request, commit, status, notes or error, linked changeset |
 
 **Stored reviews and the cache.** `input_hash` covers the model, the prompt template, the commit message, the context and the diff. If any of them changes, the stored review is treated as stale and regenerated on the next run. That includes editing the prompt, so a prompt change regenerates everything once.
 
@@ -267,6 +324,8 @@ The suite uses a fake model, so it makes no API calls.
 - **Surrounding code** is only included for a file's latest stored change, because the database stores current file content, not the content at each commit.
 - **Import detection is a heuristic**, and a single hunk larger than the diff limit is truncated.
 - **A request body without a `Content-Length` header** (chunked upload) isn't stopped by the body limit, so put a reverse proxy with its own limit in front of a public deployment. The 50 KB per file and 500 KB total limits still apply once the body is parsed.
+- **Webhook reviews aren't posted back to GitHub.** Read them through the API. Commenting on the pull request is a possible next step.
+- **One key owns all webhook reviews**, whatever the repository.
 - `commit_file_linker.link_commit_to_files` returns inside its loop, so it only checks the first change.
 - `review` needs `OPENAI_API_KEY` even when every review is already stored.
 - Review quality, the default 4000-character context budget and the default of 4 workers have not been tuned on real data.

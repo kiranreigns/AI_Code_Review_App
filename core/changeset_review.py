@@ -16,6 +16,10 @@ logger = logging.getLogger(__name__)
 TERMINAL_STATUSES = ("completed", "partial", "failed", "cancelled")
 
 
+class PrepareFailed(Exception):
+    """Preparing a changeset (for example downloading its files) failed for good."""
+
+
 class LeaseLost(Exception):
     """The worker no longer owns the job, so another worker is (or will be) running it."""
 
@@ -25,6 +29,7 @@ def run_changeset_review(
     session_factory: Callable,
     llm_factory: Callable,
     heartbeat: Optional[Callable[[], bool]] = None,
+    prepare: Optional[Callable] = None,
 ) -> None:
     """
     Review the files of a changeset that haven't been reviewed yet.
@@ -37,6 +42,10 @@ def run_changeset_review(
     Args:
         heartbeat: Called between files to keep the job's lease alive. If it
             returns False, LeaseLost is raised.
+        prepare: Called with (session, changeset) before the files are reviewed, to
+            fill in files that aren't stored yet (webhook changesets). It raises
+            PrepareFailed for a permanent problem, which fails the changeset. Any
+            other error is raised so the queue retries the job.
     """
     session = session_factory()
     try:
@@ -54,6 +63,14 @@ def run_changeset_review(
         if not started:
             return
         session.refresh(changeset)
+
+        if prepare is not None:
+            try:
+                prepare(session, changeset)
+            except PrepareFailed as e:
+                logger.warning("Changeset %s could not be prepared: %s", changeset_id, e)
+                _fail_all(session, changeset, str(e))
+                return
 
         try:
             llm = llm_factory()

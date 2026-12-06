@@ -20,7 +20,7 @@ from db.models import ApiKey, Base, Changeset, ChangesetFile, CodeFile
 ROOT = Path(__file__).resolve().parent.parent
 APP_TABLES = {
     "api_keys", "changeset_files", "changesets", "code_files",
-    "commits", "file_commits", "jobs", "reviews",
+    "commits", "file_commits", "jobs", "reviews", "webhook_events",
 }
 
 
