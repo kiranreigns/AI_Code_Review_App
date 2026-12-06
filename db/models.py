@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import BigInteger, Boolean, Column, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import relationship
 
@@ -150,4 +150,38 @@ class WebhookEvent(Base):
   notes = Column(Text)  # for example, files that could not be reviewed
   changeset_id = Column(Integer, ForeignKey('changesets.id'), index=True)
   api_key_id = Column(Integer, ForeignKey('api_keys.id'), index=True)
+  # The GitHub App installation the delivery came from. Null for a webhook set
+  # up on a single repository (reviewed with GITHUB_TOKEN instead).
+  installation_id = Column(Integer, ForeignKey('github_installations.id'), index=True)
   received_at = Column(DateTime)
+  installation = relationship('GitHubInstallation')
+
+
+class GitHubInstallation(Base):
+  """One account (user or organization) that installed the GitHub App."""
+  __tablename__ = 'github_installations'
+  id = Column(Integer, primary_key=True)
+  installation_id = Column(BigInteger, nullable=False, unique=True)  # GitHub's id
+  account_login = Column(String, nullable=False)
+  account_type = Column(String)  # User | Organization
+  status = Column(String, nullable=False, default='active')  # active | suspended | deleted
+  # The API key that can read this installation's reviews. Null until linked
+  # (python main.py github link). The reviews still run.
+  api_key_id = Column(Integer, ForeignKey('api_keys.id'), index=True)
+  created_at = Column(DateTime, default=datetime.now)
+  updated_at = Column(DateTime, default=datetime.now)
+  repositories = relationship('Repository', back_populates='installation',
+                              cascade='all, delete-orphan', order_by='Repository.full_name')
+
+
+class Repository(Base):
+  """A repository an installation gave the App access to."""
+  __tablename__ = 'repositories'
+  id = Column(Integer, primary_key=True)
+  installation_id = Column(Integer, ForeignKey('github_installations.id'), nullable=False, index=True)
+  github_id = Column(BigInteger, nullable=False, unique=True)  # stays the same when a repository is renamed
+  full_name = Column(String, nullable=False, index=True)  # owner/name
+  private = Column(Boolean)
+  removed_at = Column(DateTime)  # set when access was taken away
+  created_at = Column(DateTime, default=datetime.now)
+  installation = relationship('GitHubInstallation', back_populates='repositories')

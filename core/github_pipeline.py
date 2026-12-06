@@ -14,7 +14,8 @@ from sqlalchemy.orm import Session
 from core.changeset_validation import MAX_FILES, MAX_TOTAL_DIFF_BYTES, FileChangeIn
 from core.changeset_review import PrepareFailed
 from db.models import Changeset, ChangesetFile, WebhookEvent
-from services.github_client import DEFAULT_API_URL, GitHubClient, GitHubError
+from services.github_app import GitHubApp, build_app_from_env
+from services.github_client import DEFAULT_API_URL, GitHubAuthError, GitHubClient, GitHubError
 
 logger = logging.getLogger(__name__)
 
@@ -79,20 +80,22 @@ class GitHubPreparer:
     Changesets that didn't come from a webhook, and ones that already have files
     (a rerun after a crash), are left alone. Permanent problems fail the changeset.
     Transient ones (GitHub down, rate limited) are raised, so the queue retries.
+
+    A delivery from a GitHub App installation is downloaded with that
+    installation's token. Others (a webhook set up on one repository) use the
+    personal token, if there is one.
     """
 
-    def __init__(self, client: Optional[GitHubClient]):
-        self.client = client
+    def __init__(self, client: Optional[GitHubClient] = None, app: Optional[GitHubApp] = None):
+        self.client = client  # uses GITHUB_TOKEN
+        self.app = app
 
     def __call__(self, session: Session, changeset: Changeset) -> None:
         event = session.query(WebhookEvent).filter(WebhookEvent.changeset_id == changeset.id).one_or_none()
         if event is None or changeset.files:
             return
-        if self.client is None:
-            self._fail(session, event, "GITHUB_TOKEN is not set where the worker runs, "
-                                       "so the pull request's files can't be downloaded")
         try:
-            items = self.client.pull_request_files(event.repo, event.pr_number)
+            items = self._download(session, event)
         except GitHubError as e:
             self._fail(session, event, str(e))
 
@@ -107,6 +110,34 @@ class GitHubPreparer:
         logger.info("Fetched %d file(s) for %s#%s (%d skipped)",
                     len(chosen), event.repo, event.pr_number, len(skipped))
 
+    def _download(self, session: Session, event: WebhookEvent) -> list[dict]:
+        installation = event.installation
+        if installation is not None and self.app is not None:
+            return self._download_as_installation(installation.installation_id, event)
+        if self.client is not None:
+            return self.client.pull_request_files(event.repo, event.pr_number)
+        if installation is not None:
+            self._fail(session, event, "GITHUB_APP_ID and the App's private key are not set where the worker "
+                                       "runs, so the pull request's files can't be downloaded")
+        self._fail(session, event, "GITHUB_TOKEN is not set where the worker runs, "
+                                   "so the pull request's files can't be downloaded")
+
+    def _download_as_installation(self, github_installation_id: int, event: WebhookEvent) -> list[dict]:
+        try:
+            return self._fetch_with_installation_token(github_installation_id, event)
+        except GitHubAuthError:
+            # A cached token can stop working early (the installation's access
+            # changed). Try once more with a new one before giving up.
+            self.app.forget_token(github_installation_id)
+            return self._fetch_with_installation_token(github_installation_id, event)
+
+    def _fetch_with_installation_token(self, github_installation_id: int, event: WebhookEvent) -> list[dict]:
+        client = self.app.client_for(github_installation_id)
+        try:
+            return client.pull_request_files(event.repo, event.pr_number)
+        finally:
+            client.close()
+
     @staticmethod
     def _fail(session: Session, event: WebhookEvent, message: str):
         event.status, event.error = "failed", message[:2000]
@@ -115,7 +146,13 @@ class GitHubPreparer:
 
 
 def build_preparer_from_env() -> GitHubPreparer:
-    """A preparer using GITHUB_TOKEN (and GITHUB_API_URL for GitHub Enterprise), if set."""
+    """
+    A preparer using the GitHub App (GITHUB_APP_ID and its private key) and/or
+    GITHUB_TOKEN, whichever are set. GITHUB_API_URL is for GitHub Enterprise.
+
+    Raises:
+        ValueError: if the App's settings are incomplete or its key can't be used.
+    """
     token = os.getenv("GITHUB_TOKEN", "").strip()
     client = GitHubClient(token, base_url=os.getenv("GITHUB_API_URL") or DEFAULT_API_URL) if token else None
-    return GitHubPreparer(client)
+    return GitHubPreparer(client, build_app_from_env())

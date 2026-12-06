@@ -4,6 +4,7 @@ import json
 import logging
 import re
 from datetime import datetime
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
@@ -13,12 +14,20 @@ from sqlalchemy.orm import Session
 from api.auth import require_api_key
 from api.db_errors import transaction
 from api.deps import get_db
-from api.limits import require_capacity
+from api.limits import require_capacity, require_installation_capacity
 from api.schemas import WebhookEventOut
+from core.github_installations import (
+    remove_repositories,
+    set_installation_status,
+    upsert_installation,
+    upsert_repository,
+)
 from core.job_queue import enqueue
 from db.models import ApiKey, Changeset, WebhookEvent
 from services.github_webhook import (
+    INSTALLATION_EVENTS,
     REVIEWED_ACTIONS,
+    InstallationPayload,
     PullRequestPayload,
     one_line,
     repo_allowed,
@@ -40,6 +49,58 @@ async def _raw_body(request: Request) -> bytes:
 
 def _ignored(reason: str) -> JSONResponse:
     return JSONResponse({"status": "ignored", "reason": reason}, status_code=200)
+
+
+def _json_object(body: bytes) -> dict:
+    try:
+        data = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(
+            status_code=400,
+            detail="The payload is not JSON. Set the webhook's content type to application/json.",
+        )
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="The payload is not a JSON object")
+    return data
+
+
+def _usable_key(db: Session, key_id: Optional[int]) -> Optional[ApiKey]:
+    key = db.get(ApiKey, key_id) if key_id else None
+    return key if key is not None and key.revoked_at is None else None
+
+
+def _handle_installation_event(db: Session, event: str, data: dict) -> JSONResponse:
+    """Keep the record of who installed the GitHub App, and which repositories they shared, up to date."""
+    try:
+        payload = InstallationPayload.model_validate(data)
+    except ValidationError:
+        raise HTTPException(status_code=400, detail="The installation payload is missing required fields")
+    action, inst = payload.action, payload.installation
+    status_for = {"created": "active", "unsuspend": "active", "suspend": "suspended", "deleted": "deleted"}
+
+    with transaction(db):
+        if event == "installation":
+            if action not in status_for:
+                return _ignored("this installation action needs no change")
+            row = upsert_installation(db, inst.id, inst.account.login, inst.account.type, status_for[action])
+            db.flush()
+            if action == "created":
+                for repo in payload.repositories:
+                    upsert_repository(db, row, repo.id, repo.full_name, repo.private)
+            elif action == "deleted":
+                set_installation_status(db, inst.id, "deleted")  # also marks its repositories removed
+        else:
+            if action not in ("added", "removed"):
+                return _ignored("this installation action needs no change")
+            row = upsert_installation(db, inst.id, inst.account.login, inst.account.type)
+            db.flush()
+            for repo in payload.repositories_added:
+                upsert_repository(db, row, repo.id, repo.full_name, repo.private)
+            remove_repositories(db, row, [repo.id for repo in payload.repositories_removed])
+        status = row.status
+
+    logger.info("GitHub App installation %s (%s): %s %s", inst.id, inst.account.login, event, action)
+    return JSONResponse({"status": "ok", "installation": status}, status_code=200)
 
 
 @router.post("/github", status_code=202)
@@ -66,19 +127,13 @@ def github_webhook(
     event = request.headers.get("x-github-event", "")
     if event == "ping":
         return JSONResponse({"status": "pong"}, status_code=200)
-    if event != "pull_request":
+    if event != "pull_request" and event not in INSTALLATION_EVENTS:
         shown = event if _EVENT_NAME.match(event) else "unknown"
         return _ignored(f"'{shown}' events are not reviewed")
 
-    try:
-        data = json.loads(body)
-    except (ValueError, UnicodeDecodeError):
-        raise HTTPException(
-            status_code=400,
-            detail="The payload is not JSON. Set the webhook's content type to application/json.",
-        )
-    if not isinstance(data, dict):
-        raise HTTPException(status_code=400, detail="The payload is not a JSON object")
+    data = _json_object(body)
+    if event in INSTALLATION_EVENTS:
+        return _handle_installation_event(db, event, data)
 
     action = data.get("action")
     if action not in REVIEWED_ACTIONS:
@@ -125,11 +180,30 @@ def github_webhook(
             status_code=200,
         )
 
-    owner = db.get(ApiKey, state.webhook_key_id) if state.webhook_key_id else None
-    if owner is None or owner.revoked_at is not None:
+    # A delivery from a GitHub App names its installation. The review belongs to
+    # it, and is downloaded with the installation's own token. A pull request
+    # event is proof the installation is active, even if its "created" event was missed.
+    installation_id = None
+    linked_key_id = None
+    if payload.installation is not None:
+        with transaction(db):
+            installation = upsert_installation(db, payload.installation.id, repo.split("/")[0])
+            db.flush()
+            if payload.repository.id is not None:
+                upsert_repository(db, installation, payload.repository.id, repo, payload.repository.private)
+            installation_id, linked_key_id = installation.id, installation.api_key_id
+
+    # Who can read the review through the API: the key linked to the installation,
+    # else the server's default key. An installation's reviews run without either.
+    owner = _usable_key(db, linked_key_id) or _usable_key(db, state.webhook_key_id)
+    if owner is not None:
+        require_capacity(db, request, owner)
+    elif installation_id is not None:
+        require_installation_capacity(db, request, installation_id)
+    else:
         logger.error("WEBHOOK_API_KEY_ID is missing, unknown or revoked; can't accept webhook reviews")
         raise HTTPException(status_code=503, detail="The webhook's API key is not set up on this server")
-    require_capacity(db, request, owner)
+    owner_id = owner.id if owner is not None else None
 
     title = one_line(pr.title, 200)
     with transaction(db):
@@ -137,7 +211,7 @@ def github_webhook(
             title=f"{repo}#{pr.number}: {title}"[:200],
             commit_message=title or None,
             status="pending",
-            api_key_id=owner.id,
+            api_key_id=owner_id,
             created_at=datetime.now(),
         )  # the files are downloaded by the worker
         db.add(changeset)
@@ -153,7 +227,8 @@ def github_webhook(
             sender=payload.sender.login if payload.sender else None,
             status="received",
             changeset_id=changeset.id,
-            api_key_id=owner.id,
+            api_key_id=owner_id,
+            installation_id=installation_id,
             received_at=datetime.now(),
         )
         db.add(record)

@@ -86,6 +86,7 @@ def sign(body: bytes, secret: str = SECRET) -> str:
 
 
 def pr_payload(action="opened", number=7, sha=SHA, repo="octo/app", title="Fix pager", draft=False, sender="octocat"):
+    """A delivery from a webhook set up on one repository (GitHub App deliveries are in test_github_app.py)."""
     return {
         "action": action,
         "number": number,
@@ -93,7 +94,6 @@ def pr_payload(action="opened", number=7, sha=SHA, repo="octo/app", title="Fix p
                          "body": "long description", "user": {"login": sender}},
         "repository": {"full_name": repo, "private": False},
         "sender": {"login": sender},
-        "installation": {"id": 1},
     }
 
 

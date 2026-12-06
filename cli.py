@@ -6,6 +6,7 @@
     python main.py api-key create NAME | list | revoke ID
     python main.py worker [--once] [--poll-interval S]
     python main.py db upgrade | current
+    python main.py github check | installations | link INSTALLATION_ID KEY_ID
 
 Reviews are stored, so repeating a review of unchanged input makes no API
 call. Use --refresh to regenerate.
@@ -183,10 +184,14 @@ def cmd_worker(args) -> int:
         return 1
     from core.github_pipeline import build_preparer_from_env
 
-    preparer = build_preparer_from_env()
-    if preparer.client is None:
-        print("Note: GITHUB_TOKEN is not set, so reviews triggered by GitHub webhooks will fail.",
-              file=sys.stderr)
+    try:
+        preparer = build_preparer_from_env()
+    except ValueError as e:  # the GitHub App settings are incomplete or the key is unusable
+        print(f"Error: {e}", file=sys.stderr)
+        return 2
+    if preparer.app is None and preparer.client is None:
+        print("Note: neither a GitHub App (GITHUB_APP_ID) nor GITHUB_TOKEN is set, "
+              "so reviews triggered by GitHub webhooks will fail.", file=sys.stderr)
     try:
         worker = Worker(
             get_session, get_default_client,
@@ -205,6 +210,69 @@ def cmd_worker(args) -> int:
         signal.signal(sig, lambda *_: worker.stop())  # finish the current job, then exit
     print(f"Worker {worker.worker_id} running. Press Ctrl+C to stop.", file=sys.stderr)
     worker.run_forever()
+    return 0
+
+
+def cmd_github(args) -> int:
+    if args.action == "check":
+        return _github_check()
+    try:
+        migrate.require_current(engine)
+    except migrate.SchemaOutOfDate as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    from core.github_installations import get_installation, link_installation
+    from db.models import GitHubInstallation
+
+    session = get_session()
+    try:
+        if args.action == "installations":
+            rows = session.query(GitHubInstallation).order_by(GitHubInstallation.id).all()
+            if not rows:
+                print("No installations yet. They appear when someone installs the GitHub App.")
+            for row in rows:
+                repos = sum(r.removed_at is None for r in row.repositories)
+                key = f"key {row.api_key_id}" if row.api_key_id else "no key linked"
+                print(f"{row.installation_id}  {row.account_login}  {row.status}  {repos} repo(s)  {key}")
+            return 0
+
+        installation = get_installation(session, args.installation_id)
+        if installation is None:
+            print(f"Error: no installation with id {args.installation_id} "
+                  "(see: python main.py github installations)", file=sys.stderr)
+            return 1
+        key = session.get(ApiKey, args.key_id)
+        if key is None or key.revoked_at is not None:
+            print(f"Error: no active API key with id {args.key_id}", file=sys.stderr)
+            return 1
+        moved = link_installation(session, installation, key)
+        session.commit()
+        print(f"Key {key.id} ({key.name}) can now read reviews for {installation.account_login}. "
+              f"{moved} existing review(s) were handed over.")
+        return 0
+    finally:
+        session.close()
+
+
+def _github_check() -> int:
+    """Ask GitHub whether the App credentials in the environment work."""
+    from services.github_app import build_app_from_env
+    from services.github_client import GitHubError, GitHubTransientError
+
+    try:
+        app = build_app_from_env()
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 2
+    if app is None:
+        print("Error: GITHUB_APP_ID is not set.", file=sys.stderr)
+        return 2
+    try:
+        info = app.describe()
+    except (GitHubError, GitHubTransientError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    print(f"OK: authenticated as GitHub App '{info.get('slug') or info.get('name')}' (id {info.get('id')}).")
     return 0
 
 
@@ -263,6 +331,15 @@ def build_parser() -> argparse.ArgumentParser:
     worker.add_argument("--lease-seconds", type=float, default=600, metavar="S",
                         help="How long a job stays claimed without a heartbeat (default: 600)")
     worker.set_defaults(func=cmd_worker)
+
+    github = sub.add_parser("github", help="Check the GitHub App and manage its installations")
+    github_sub = github.add_subparsers(dest="action", required=True)
+    github_sub.add_parser("check", help="Check that the App's id and private key work")
+    github_sub.add_parser("installations", help="List the accounts that installed the App")
+    link = github_sub.add_parser("link", help="Let an API key read an installation's reviews")
+    link.add_argument("installation_id", type=int, help="GitHub's installation id (see: github installations)")
+    link.add_argument("key_id", type=int, help="API key id (see: api-key list)")
+    github.set_defaults(func=cmd_github)
 
     db = sub.add_parser("db", help="Manage the database schema (migrations)")
     db_sub = db.add_subparsers(dest="action", required=True)

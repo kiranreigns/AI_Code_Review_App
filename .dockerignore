@@ -10,3 +10,4 @@
 *.db
 tests
 web/node_modules
+*.pem

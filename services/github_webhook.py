@@ -11,6 +11,8 @@ from services.github_client import is_valid_repo_name
 
 MIN_SECRET_CHARS = 16
 REVIEWED_ACTIONS = ("opened", "synchronize", "reopened", "ready_for_review")
+INSTALLATION_EVENTS = ("installation", "installation_repositories")
+MAX_LISTED_REPOSITORIES = 5000  # far above what GitHub sends in one delivery
 
 _SHA = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _DELIVERY = re.compile(r"^[A-Za-z0-9-]{8,64}$")
@@ -71,6 +73,8 @@ class _PullRequest(BaseModel):
 
 class _Repository(BaseModel):
     full_name: str
+    id: Optional[int] = Field(default=None, gt=0)
+    private: Optional[bool] = None
 
     @field_validator("full_name")
     @classmethod
@@ -86,6 +90,47 @@ class PullRequestPayload(BaseModel):
     pull_request: _PullRequest
     repository: _Repository
     sender: Optional[_User] = None
+    installation: Optional["_InstallationRef"] = None  # present when a GitHub App sent the delivery
+
+
+class _InstallationRef(BaseModel):
+    id: int = Field(gt=0)
+
+
+class _Account(BaseModel):
+    login: str = Field(min_length=1, max_length=100)
+    type: Optional[str] = Field(default=None, max_length=30)
+
+
+class _Installation(BaseModel):
+    id: int = Field(gt=0)
+    account: _Account
+
+
+class _ListedRepository(BaseModel):
+    """A repository as listed in installation events."""
+    id: int = Field(gt=0)
+    full_name: str
+    private: Optional[bool] = None
+
+    @field_validator("full_name")
+    @classmethod
+    def name_looks_right(cls, v: str) -> str:
+        if not is_valid_repo_name(v):
+            raise ValueError("not a repository name")
+        return v
+
+
+class InstallationPayload(BaseModel):
+    """An `installation` or `installation_repositories` delivery from a GitHub App."""
+    action: str
+    installation: _Installation
+    repositories: list[_ListedRepository] = Field(default_factory=list, max_length=MAX_LISTED_REPOSITORIES)
+    repositories_added: list[_ListedRepository] = Field(default_factory=list, max_length=MAX_LISTED_REPOSITORIES)
+    repositories_removed: list[_ListedRepository] = Field(default_factory=list, max_length=MAX_LISTED_REPOSITORIES)
+
+
+PullRequestPayload.model_rebuild()
 
 
 def repo_allowed(full_name: str, patterns: list[str]) -> bool:

@@ -19,8 +19,8 @@ from db.models import ApiKey, Base, Changeset, CodeFile
 
 ROOT = Path(__file__).resolve().parent.parent
 APP_TABLES = {
-    "api_keys", "changeset_files", "changesets", "code_files",
-    "commits", "file_commits", "jobs", "review_findings", "reviews", "webhook_events",
+    "api_keys", "changeset_files", "changesets", "code_files", "commits", "file_commits",
+    "github_installations", "jobs", "repositories", "review_findings", "reviews", "webhook_events",
 }
 
 
@@ -228,6 +228,38 @@ def test_the_findings_migration_can_be_undone(engine):
     assert "review_findings" not in tables(engine)
     cols = {c["name"] for c in inspect(engine).get_columns("changeset_files")}
     assert "summary" not in cols and "review_text" in cols
+
+
+def test_the_github_app_tables_are_added_without_touching_existing_events(engine):
+    upgrade(engine, "0004")
+    assert not {"github_installations", "repositories"} & tables(engine)
+    with engine.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO webhook_events (id, delivery_id, event, repo, status) "
+            "VALUES (3, 'delivery-0001', 'pull_request', 'octo/app', 'fetched')"
+        ))
+
+    upgrade(engine)
+
+    assert {"github_installations", "repositories"} <= tables(engine)
+    assert "ix_webhook_events_installation_id" in index_names(engine, "webhook_events")
+    with engine.connect() as conn:
+        row = conn.execute(text("SELECT delivery_id, status, installation_id FROM webhook_events")).one()
+    assert tuple(row) == ("delivery-0001", "fetched", None)
+    assert is_current(engine)
+
+
+def test_the_github_app_migration_can_be_undone(engine):
+    from alembic import command
+
+    upgrade(engine)
+    config = migrate._config()
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0004")
+    assert not {"github_installations", "repositories"} & tables(engine)
+    cols = {c["name"] for c in inspect(engine).get_columns("webhook_events")}
+    assert "installation_id" not in cols and "delivery_id" in cols
 
 
 # --- schema checks -------------------------------------------------------------
