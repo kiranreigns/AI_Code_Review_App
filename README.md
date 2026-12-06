@@ -40,6 +40,7 @@ DATABASE_URL=sqlite:///codebase.db   # default. Any SQLAlchemy URL works, for ex
 OPENAI_MODEL=...                     # overrides the default model
 MAX_ACTIVE_PER_KEY=10                # unfinished changesets one API key may have at once
 EMBEDDED_WORKER=false                # true runs a worker inside the API process (development)
+SCAN_ROOTS=/home/me/repos            # directories POST /scan may scan (absolute, separated like PATH). Unset disables it
 ```
 
 The default model name is set in `services/llm_client.py`. If your account doesn't have it, set `OPENAI_MODEL`.
@@ -136,6 +137,7 @@ curl -H "X-API-Key: cra_..." http://127.0.0.1:8000/changesets/1
 | `POST /changesets/{id}/cancel` | Stop an unfinished changeset |
 | `POST /changesets/{id}/retry` | Review the failed files again (failed or partial changesets only) |
 | `DELETE /changesets/{id}` | Delete a finished changeset with its files and reviews |
+| `POST /scan` | Count the code files in a directory on the server. Body: `{"repo_path": "/abs/path"}`. Disabled unless `SCAN_ROOTS` is set |
 | `GET /health` | Liveness check (no key needed) |
 
 Each entry in `files` is the diff for **one** file. A request is rejected with `422` if a diff is empty, malformed or covers several files, if paths repeat, or if there are more than 50 files. It gets `429` if the key already has too many unfinished changesets.
@@ -147,6 +149,18 @@ Each entry in `files` is the diff for **one** file. A request is rejected with `
 - **Retry** resets only the failed files and queues the changeset again, so files that already have a review are not sent to the model again. It returns `202`, and it is refused with `409` for a changeset that isn't failed or partial, and with `429` if you're at your limit.
 - **Delete** needs the changeset to be finished. Cancel an unfinished one first, and if a worker is still stopping you get `409`, so try again shortly.
 - All three return `404` for changesets that belong to another key.
+
+### Scanning a directory
+
+`POST /scan` returns how many code files the scanner processed, and stores nothing:
+
+```bash
+curl -X POST http://127.0.0.1:8000/scan -H "X-API-Key: cra_..." -H "content-type: application/json" \
+  -d '{"repo_path": "/home/me/repos/my-project"}'
+# {"repo_path": "/home/me/repos/my-project", "files_processed": 42}
+```
+
+Because the caller supplies a path on the **server's** filesystem, the endpoint is off unless you set `SCAN_ROOTS`, and it only scans directories inside those roots. Paths are resolved first, so `..` and symlinks can't escape a root. A path outside the roots gets `403` whether or not it exists, so the endpoint can't be used to explore the filesystem. A missing directory gets `404`, a file instead of a directory gets `400`, and any unexpected failure gets a generic `500` with the details in the server log only. Roots must be absolute paths, and the app refuses to start if one isn't.
 
 ### Workers and the queue
 
