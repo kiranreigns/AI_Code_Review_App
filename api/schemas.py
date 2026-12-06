@@ -135,6 +135,7 @@ class WebhookEventOut(BaseModel):
     repo: str
     pr_number: Optional[int] = None
     head_sha: Optional[str] = None
+    base_sha: Optional[str] = None  # set when only the changes since this commit were reviewed
     pr_title: Optional[str] = None
     sender: Optional[str] = None
     status: str

@@ -4,11 +4,12 @@ Used by both review paths (API changesets and the command line), so they share
 one output shape.
 """
 
+import hashlib
 import logging
 from dataclasses import dataclass, field
 from typing import Optional
 
-from core.diff_parser import commentable_lines
+from core.diff_parser import commentable_lines, parse_diff
 from services.review_schema import Finding, ReviewResult, render_markdown
 
 logger = logging.getLogger(__name__)
@@ -90,3 +91,33 @@ def review_chunks(llm, path: str, chunks: list[str], commit_message=None, contex
     else:
         text = render_markdown(ReviewResult(summary="\n\n".join(summaries), findings=findings))
     return FileReviewResult(summary="\n\n".join(summaries), findings=findings, text=text)
+
+
+def fingerprint(path: str, finding: Finding, diff_text: str) -> str:
+    """
+    A stable id for "this problem at this place", used to avoid posting a
+    finding again when a later review of the same pull request finds it too.
+
+    A model words the same problem differently each time, so the title can't be
+    relied on. A finding on a line is identified by the file, the category and
+    the code on that line (ignoring whitespace), which also survives the line
+    moving up or down. A finding about the whole file falls back to its title.
+    """
+    anchor = None
+    if finding.line is not None:
+        try:
+            for file_diff in parse_diff(diff_text or ""):
+                for hunk in file_diff.hunks:
+                    for line in hunk.lines:
+                        if line.new_lineno == finding.line:
+                            anchor = "code:" + "".join(line.content.split())
+        except ValueError:
+            anchor = None
+    if not anchor or anchor == "code:":  # no line, not found, or a blank line
+        anchor = "title:" + " ".join(finding.title.lower().split())
+    digest = hashlib.sha256()
+    for part in (path, finding.category, anchor):
+        encoded = part.encode("utf-8")
+        digest.update(len(encoded).to_bytes(4, "big"))
+        digest.update(encoded)
+    return digest.hexdigest()[:32]

@@ -248,3 +248,43 @@ def test_a_review_is_posted_and_its_github_ids_are_stored(sf, keypair):
     assert (event.review_status, event.github_review_id, event.check_run_id) == ("posted", 9_000_000_001, 9_000_000_002)
     assert len(github.accepted_reviews) == 1 and github.accepted_reviews[0]["comments"][0]["line"] == 2
     s.close()
+
+
+def test_a_second_push_is_reviewed_incrementally_and_repeats_are_left_out(sf, keypair):
+    """The queries behind incremental reviews (previous commit, fingerprints already posted) on Postgres."""
+    from core.github_publisher import GitHubPublisher
+    from tests.test_incremental_reviews import PR_V1, PR_V2, SHA1, SHA2, SINCE_V1, GitHub
+
+    class SameFinding:  # reports line 4, which both the first diff and the increment contain
+        def review_structured(self, file_path, diff, commit_message=None, context=None):
+            return ReviewResult(summary="s", findings=[Finding(line=4, title="Check d")])
+
+    github = GitHub()
+    app = create_app(sf, lambda: LLM(), embedded_worker=False, github_webhook_secret=SECRET)
+    github_app = github.app(keypair[0])
+
+    def push(c, sha, action, delivery, pr_patch):
+        github.files = [{"filename": "a.py", "patch": pr_patch}]
+        payload = {"action": action, "number": 7, "installation": {"id": 4242},
+                   "pull_request": {"number": 7, "title": "Fix", "draft": False, "head": {"sha": sha}},
+                   "repository": {"full_name": "octo/app", "id": 5}, "sender": {"login": "octocat"}}
+        body = json.dumps(payload).encode()
+        r = c.post("/webhooks/github", content=body, headers={
+            "content-type": "application/json", "x-github-event": "pull_request", "x-github-delivery": delivery,
+            "x-hub-signature-256": "sha256=" + hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest(),
+        })
+        assert r.status_code == 202, r.text
+        Worker(sf, SameFinding, prepare=GitHubPreparer(app=github_app), publish=GitHubPublisher(github_app)).drain()
+
+    with TestClient(app) as c:
+        push(c, SHA1, "opened", "72d3162e-cc78-11e3-81ab-4c9367dc0011", PR_V1)
+        push(c, SHA2, "synchronize", "72d3162e-cc78-11e3-81ab-4c9367dc0012", PR_V2)
+
+    s = sf()
+    first, second = s.query(WebhookEvent).order_by(WebhookEvent.id).all()
+    assert (first.base_sha, second.base_sha) == (None, SHA1)
+    assert s.query(ChangesetFile).filter(ChangesetFile.changeset_id == second.changeset_id).one().diff_text == SINCE_V1
+    s.close()
+    # The same finding is reported both times: posted once, then left out.
+    assert len(github.accepted_reviews[0]["comments"]) == 1 and "comments" not in github.accepted_reviews[1]
+    assert "not repeated" in github.accepted_reviews[1]["body"]
