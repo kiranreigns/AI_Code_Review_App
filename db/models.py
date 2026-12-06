@@ -154,6 +154,15 @@ class WebhookEvent(Base):
   # up on a single repository (reviewed with GITHUB_TOKEN instead).
   installation_id = Column(Integer, ForeignKey('github_installations.id'), index=True)
   received_at = Column(DateTime)
+  # Posting the review back to the pull request (GitHub App installations only):
+  # null (not posted yet) -> posted | failed | skipped. review_error holds the
+  # reason, or a note about a part that could not be done.
+  review_status = Column(String)
+  review_error = Column(Text)
+  github_review_id = Column(BigInteger)
+  review_url = Column(String)
+  check_run_id = Column(BigInteger)
+  posted_at = Column(DateTime)
   installation = relationship('GitHubInstallation')
 
 

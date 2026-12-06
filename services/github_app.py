@@ -10,7 +10,7 @@ import os
 import threading
 import time
 from datetime import datetime
-from typing import Callable, Optional
+from typing import Callable, Optional, TypeVar
 
 import httpx
 import jwt
@@ -20,6 +20,7 @@ from services.github_client import (
     GitHubAuthError,
     GitHubClient,
     GitHubError,
+    GitHubForbidden,
     GitHubNotFound,
     GitHubRateLimited,
     GitHubTransientError,
@@ -27,6 +28,8 @@ from services.github_client import (
     is_rate_limited,
     send,
 )
+
+T = TypeVar("T")
 
 JWT_LIFETIME_SECONDS = 9 * 60  # GitHub allows at most 10 minutes
 CLOCK_DRIFT_SECONDS = 60  # issue the JWT slightly in the past, in case our clock runs fast
@@ -110,6 +113,28 @@ class GitHubApp:
             transport=self._transport,
             credential="the GitHub App's installation",
         )
+
+    def call(self, installation_id: int, action: Callable[[GitHubClient], T]) -> T:
+        """
+        Run `action` with a client for the installation.
+
+        A cached token can stop working before it expires (the installation's
+        access changed). If GitHub rejects it, the action runs once more with a
+        new token. A refusal for lack of permission (403) is not retried, since a
+        new token would have the same permissions.
+        """
+        for attempt in (1, 2):
+            client = self.client_for(installation_id)
+            try:
+                return action(client)
+            except GitHubForbidden:
+                raise
+            except GitHubAuthError:
+                self.forget_token(installation_id)
+                if attempt == 2:
+                    raise
+            finally:
+                client.close()
 
     def describe(self) -> dict:
         """Ask GitHub who this App is. Used to check that the credentials work."""

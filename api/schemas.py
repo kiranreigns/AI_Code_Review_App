@@ -142,3 +142,8 @@ class WebhookEventOut(BaseModel):
     notes: Optional[str] = None
     changeset_id: Optional[int] = None
     received_at: Optional[datetime] = None
+    # Posting the review to the pull request: null (not yet), posted, failed or skipped.
+    review_status: Optional[str] = None
+    review_error: Optional[str] = None
+    review_url: Optional[str] = None
+    posted_at: Optional[datetime] = None

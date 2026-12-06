@@ -220,3 +220,31 @@ def test_an_app_installation_is_recorded_and_its_pull_request_queued(sf):
     assert s.query(WebhookEvent).one().installation_id == installation.id
     assert s.query(Changeset).one().api_key_id is None
     s.close()
+
+
+def test_a_review_is_posted_and_its_github_ids_are_stored(sf, keypair):
+    """The publisher's bookkeeping (64-bit GitHub ids, commits between steps) on Postgres."""
+    from core.github_publisher import GitHubPublisher
+    from tests.test_github_publisher import FakeGitHub
+
+    github = FakeGitHub()
+    app = create_app(sf, lambda: LLM(), embedded_worker=False, github_webhook_secret=SECRET)
+    payload = {"action": "opened", "number": 7, "installation": {"id": 9_000_000_000},
+               "pull_request": {"number": 7, "title": "Fix", "draft": False, "head": {"sha": "d" * 40}},
+               "repository": {"full_name": "octo/app", "id": 5}, "sender": {"login": "octocat"}}
+    body = json.dumps(payload).encode()
+    with TestClient(app) as c:
+        r = c.post("/webhooks/github", content=body, headers={
+            "content-type": "application/json", "x-github-event": "pull_request",
+            "x-github-delivery": "72d3162e-cc78-11e3-81ab-4c9367dc0009",
+            "x-hub-signature-256": "sha256=" + hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest(),
+        })
+        assert r.status_code == 202, r.text
+    github_app = github.app(keypair[0])
+    Worker(sf, lambda: LLM(), prepare=GitHubPreparer(app=github_app), publish=GitHubPublisher(github_app)).drain()
+
+    s = sf()
+    event = s.query(WebhookEvent).one()
+    assert (event.review_status, event.github_review_id, event.check_run_id) == ("posted", 9_000_000_001, 9_000_000_002)
+    assert len(github.accepted_reviews) == 1 and github.accepted_reviews[0]["comments"][0]["line"] == 2
+    s.close()

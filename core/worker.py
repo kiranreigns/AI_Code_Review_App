@@ -31,6 +31,7 @@ class Worker:
         poll_interval: float = 2.0,
         lease_seconds: float = job_queue.DEFAULT_LEASE_SECONDS,
         prepare: Optional[Callable] = None,
+        publish: Optional[Callable] = None,
     ):
         if poll_interval <= 0 or lease_seconds <= 0:
             raise ValueError("poll_interval and lease_seconds must be > 0")
@@ -40,6 +41,7 @@ class Worker:
         self.poll_interval = poll_interval
         self.lease_seconds = lease_seconds
         self.prepare = prepare  # fills in a changeset's files before review (see core/github_pipeline.py)
+        self.publish = publish  # posts a finished review somewhere (see core/github_publisher.py)
         self._stop = threading.Event()
 
     def process_one(self) -> bool:
@@ -59,6 +61,7 @@ class Worker:
                     self.llm_factory,
                     heartbeat=lambda: self._heartbeat(job_id),
                     prepare=self.prepare,
+                    publish=self.publish,
                 )
             except LeaseLost:
                 logger.warning("Worker %s lost the lease on job %s", self.worker_id, job_id)

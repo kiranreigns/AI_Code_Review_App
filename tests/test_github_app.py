@@ -3,8 +3,6 @@ from datetime import datetime, timezone
 import httpx
 import jwt
 import pytest
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -31,15 +29,6 @@ from tests.test_github_webhook import LLM, PATCH, SECRET, count, deliver, one, p
 
 INSTALLATION = 4242
 NOW = 1_800_000_000.0
-
-
-@pytest.fixture(scope="module")
-def keypair():
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    pem = key.private_bytes(
-        serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption()
-    ).decode()
-    return pem, key.public_key()
 
 
 class Clock:

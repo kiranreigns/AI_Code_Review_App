@@ -31,6 +31,7 @@ def run_changeset_review(
     llm_factory: Callable,
     heartbeat: Optional[Callable[[], bool]] = None,
     prepare: Optional[Callable] = None,
+    publish: Optional[Callable] = None,
 ) -> None:
     """
     Review the files of a changeset that haven't been reviewed yet.
@@ -47,11 +48,19 @@ def run_changeset_review(
             fill in files that aren't stored yet (webhook changesets). It raises
             PrepareFailed for a permanent problem, which fails the changeset. Any
             other error is raised so the queue retries the job.
+        publish: Called with (session, changeset) once the review has finished, to
+            post it somewhere (a pull request). Also called when the job runs again
+            for a changeset that is already finished, so a failed post is retried
+            without reviewing again. It must tolerate being called more than once.
     """
     session = session_factory()
     try:
         changeset = session.get(Changeset, changeset_id)
-        if changeset is None or changeset.status in TERMINAL_STATUSES:
+        if changeset is None:
+            return
+        if changeset.status in TERMINAL_STATUSES:
+            if publish is not None:
+                publish(session, changeset)
             return
         # Conditional, so a cancel that lands between the read above and this
         # write is not undone. "running" is allowed too: that is a rerun after a crash.
@@ -96,6 +105,9 @@ def run_changeset_review(
             session.commit()
 
         _finish(session, changeset, "authentication failed" if auth_error else None)
+        if publish is not None:
+            session.refresh(changeset)
+            publish(session, changeset)
     except Exception:
         session.rollback()
         raise
