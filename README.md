@@ -17,6 +17,7 @@ Reviews code changes with an OpenAI model. It can work from a git repository (sc
 - **API keys**: every API route needs a key. Each key sees only its own changesets.
 - **Durable job queue**: submitted reviews run in separate worker processes. Queued work survives restarts, and a job whose worker crashes is picked up by another worker.
 - **Per-repository settings**: a `.ai-review.yaml` file sets which paths are reviewed, extra instructions for the model, and the lowest severity to post.
+- **Accounts and dashboard API**: people sign in with GitHub and see only the repositories they can open on GitHub: their reviews, findings and usage, plus a per-repository switch for automatic reviews.
 - **GitHub App**: install the App on an account, and opening or pushing to a pull request queues a review of its changed files automatically. The review is posted on the pull request as line comments with one-click suggestions, plus a check run. A webhook on a single repository with a personal token works too.
 
 ## Requirements
@@ -379,6 +380,44 @@ Each event shows what happened in `review_status`: `posted`, `failed`, `skipped`
 
 Text written by the model can't notify anyone: `@name` outside code is posted with an invisible break after the `@`.
 
+### Dashboard API and sign-in
+
+The web dashboard (a separate frontend) talks to these routes. They use a **session token**, not an API key, and a user sees only what GitHub says they can open.
+
+**Set up sign-in** on the same GitHub App: under *General*, generate a **client secret**, and set the **Callback URL** to the page of the web app that receives GitHub's answer (for example `http://localhost:3000/auth/callback`). Then set:
+
+```
+GITHUB_CLIENT_ID=Iv...                              # the App's Client ID
+GITHUB_CLIENT_SECRET=...
+GITHUB_OAUTH_REDIRECT_URI=http://localhost:3000/auth/callback   # exactly the Callback URL
+# SESSION_TTL_HOURS=24
+```
+
+Without them the sign-in routes answer 503 and everything else keeps working.
+
+**The sign-in flow.** The browser never calls this API to sign in. The web app's server does:
+
+1. It makes a random `state`, keeps it in a cookie, and asks `GET /auth/github/url?state=...` where to send the browser.
+2. GitHub sends the person back to the Callback URL with `?code=...&state=...`. The web app checks `state` against its cookie.
+3. It sends the code to `POST /auth/github/exchange` with `{"code": "..."}`, and gets back `{"token": "crs_...", "expires_at": ..., "user": {...}}`.
+4. It keeps the token in an httpOnly cookie, and sends it on every API call as `Authorization: Bearer crs_...`. The token never reaches the browser's JavaScript, and because the API reads no cookies, it needs no CORS or CSRF handling.
+
+At sign-in the API asks GitHub, as the user, which installations and repositories they can open, and whether they are admin on each. It records that and drops GitHub's token. Sessions last 24 hours (`SESSION_TTL_HOURS`) and can be ended with `POST /auth/logout`. Only a hash of the session token is stored.
+
+| Route | What it does |
+| --- | --- |
+| `GET /me` | The signed-in user |
+| `GET /accounts` | GitHub accounts (people or organizations) with repositories the user can open |
+| `GET /accounts/{id}/repositories` | Their repositories, with `auto_review`, `can_admin`, review count and last review |
+| `PATCH /repositories/{id}` | `{"auto_review": false}` stops automatic reviews. Needs admin access to the repository on GitHub |
+| `GET /repositories/{id}/reviews` | A repository's reviews, newest first (`pr_number`, `limit`, `offset`), with finding counts by severity |
+| `GET /reviews/{id}` | One review: files, summaries and findings |
+| `GET /accounts/{id}/usage?days=30` | Reviews, reviewed files and findings over a period |
+
+Anything the user can't open answers **404**, the same as something that doesn't exist, so ids can't be probed. A user in an organization sees only the organization's repositories that they can open themselves. API keys and session tokens are not interchangeable.
+
+While `auto_review` is off for a repository, its pull requests are acknowledged and not reviewed.
+
 ### Workers and the queue
 
 - A worker claims the oldest job and keeps a lease on it, renewing the lease between files.
@@ -394,11 +433,11 @@ Text written by the model can't notify anyone: `@name` outside code is posted wi
 .
 ├── api/
 │   ├── main.py               # create_app(): app factory, optional embedded worker
-│   ├── auth.py               # X-API-Key dependency
+│   ├── auth.py               # X-API-Key and session-token dependencies
 │   ├── deps.py               # per-request database session
 │   ├── schemas.py            # Pydantic request/response models and validation
 │   ├── limits.py             # per-key cap on unfinished changesets
-│   └── routes/               # changesets, scan, webhooks
+│   └── routes/               # changesets, scan, webhooks, auth (sign-in), dashboard
 ├── core/
 │   ├── scanner.py            # RepositoryScanner: finds and reads code files
 │   ├── storage.py            # store files and per-file diffs
@@ -413,6 +452,7 @@ Text written by the model can't notify anyone: `@name` outside code is posted wi
 │   ├── structured_review.py  # merges chunk reviews and ties findings to diff lines
 │   ├── changeset_validation.py  # rules for submitted file paths and diffs
 │   ├── github_pipeline.py    # downloads a pull request's files before its review
+│   ├── accounts.py           # users, sessions, and who may see which repository
 │   ├── github_installations.py  # who installed the App, their repositories, linking to API keys
 │   ├── github_publisher.py   # posts a finished review to its pull request
 │   ├── repo_config.py        # .ai-review.yaml: settings, path patterns, validation
@@ -433,6 +473,7 @@ Text written by the model can't notify anyone: `@name` outside code is posted wi
 │   ├── review_schema.py      # the JSON shape of a review, parsing and Markdown rendering
 │   ├── github_client.py      # GitHub REST client (pull request files)
 │   ├── github_app.py         # GitHub App sign-in: JWT and installation tokens
+│   ├── github_oauth.py       # "Sign in with GitHub": code exchange, the user's repositories
 │   └── github_webhook.py     # signature check and payload models
 ├── git_extractor.py          # GitHistoryExtractor
 ├── commit_file_linker.py     # link commits to their file changes
@@ -459,7 +500,10 @@ Text written by the model can't notify anyone: `@name` outside code is posted wi
 | `jobs` | Queue: status, attempts, lease owner and expiry, retry time, last error |
 | `webhook_events` | One GitHub delivery: delivery id (unique), repository, pull request, commit, status, notes or error, linked changeset and installation, and where its review was posted |
 | `github_installations` | One account that installed the GitHub App: GitHub's installation id, account, status, linked API key |
-| `repositories` | A repository an installation shared with the App: GitHub's id, name, when access was removed |
+| `repositories` | A repository an installation shared with the App: GitHub's id, name, when access was removed, whether automatic reviews are on |
+| `users` | A person who signed in to the dashboard: GitHub's id, login, name, avatar |
+| `user_sessions` | A dashboard sign-in: hash of the session token, expiry, when it was ended |
+| `repository_access` | A repository a user could open on GitHub at their last sign-in, and whether they are admin. The boundary between customers |
 
 **Stored reviews and the cache.** `input_hash` covers the model, the prompt template, the commit message, the context and the diff. If any of them changes, the stored review is treated as stale and regenerated on the next run. That includes editing the prompt, so a prompt change regenerates everything once.
 
@@ -494,7 +538,10 @@ TEST_DATABASE_URL=postgresql+psycopg2://postgres:test@localhost:55432/postgres u
 - **Surrounding code** is only included for a file's latest stored change, because the database stores current file content, not the content at each commit.
 - **Import detection is a heuristic**, and a single hunk larger than the diff limit is truncated.
 - **A request body without a `Content-Length` header** (chunked upload) isn't stopped by the body limit, so put a reverse proxy with its own limit in front of a public deployment. The 50 KB per file and 500 KB total limits still apply once the body is parsed.
-- **Posting to pull requests has not been run against GitHub itself.** It is tested with a faked GitHub, like the rest of the App flow.
+- **Little of this has run against real GitHub.** A full review and an incremental review (a second push) were each posted on one small pull request. That the incremental review leaves out findings already posted, `.ai-review.yaml` and the dashboard sign-in are tested with a faked GitHub only.
+- **Dashboard access is as fresh as the last sign-in.** If someone loses access to a repository on GitHub, they keep seeing its reviews until their session ends (24 hours by default) and they sign in again. Lower `SESSION_TTL_HOURS` to tighten this.
+- **Sign-in has no rate limit yet.** `POST /auth/github/exchange` accepts any number of attempts. Put a limit in front of a public deployment. Rate limiting is planned for the hardening step.
+- **Usage is counts only.** Token use and cost per account are not measured yet.
 - **The config is read on every review.** One extra GitHub request per review, with no caching. A change to the file applies from the next review, and does not re-review open pull requests.
 - **Instructions are trusted as the maintainers' words.** Anyone who can push to the default branch can steer the reviews of that repository through `instructions`. They can't change the reply format, and the model's text still can't notify people.
 - **Fingerprints are approximate.** Two different problems of the same category on the same line of code count as one, so the second is not posted. A problem the model reports on a different line the next time is posted again.
