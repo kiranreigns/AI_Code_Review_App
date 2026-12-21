@@ -148,3 +148,102 @@ class WebhookEventOut(BaseModel):
     review_error: Optional[str] = None
     review_url: Optional[str] = None
     posted_at: Optional[datetime] = None
+
+
+# ---- Dashboard (signed-in users) ----
+
+SeverityCounts = dict[str, int]
+
+
+class UserOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    login: str
+    name: Optional[str] = None
+    avatar_url: Optional[str] = None
+
+
+class AuthorizeUrlOut(BaseModel):
+    url: str
+
+
+class ExchangeIn(BaseModel):
+    code: str = Field(min_length=1, max_length=200)
+
+
+class SessionOut(BaseModel):
+    token: str
+    token_type: Literal["bearer"] = "bearer"
+    expires_at: datetime  # UTC
+    user: UserOut
+
+
+class AccountOut(BaseModel):
+    """A GitHub account (person or organization) that installed the App, as far as the user can see it."""
+    id: int
+    login: str
+    type: Optional[str] = None
+    repository_count: int
+
+
+class RepositoryOut(BaseModel):
+    id: int
+    full_name: str
+    private: Optional[bool] = None
+    auto_review: bool
+    can_admin: bool  # whether the user may change the repository's settings
+    review_count: int = 0
+    last_review_at: Optional[datetime] = None
+
+
+class RepositoryUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    auto_review: bool
+
+
+class ReviewSummaryOut(BaseModel):
+    """One review of a pull request, as listed."""
+    id: int
+    repository_id: Optional[int] = None
+    repository: str
+    pr_number: Optional[int] = None
+    pr_title: Optional[str] = None
+    head_sha: Optional[str] = None
+    base_sha: Optional[str] = None  # set when only the changes since this commit were reviewed
+    sender: Optional[str] = None
+    status: str  # pending, running, completed, partial, failed or cancelled
+    error: Optional[str] = None
+    received_at: Optional[datetime] = None
+    review_status: Optional[str] = None  # whether it was posted to the pull request
+    review_url: Optional[str] = None
+    findings: SeverityCounts
+
+
+class ReviewFileOut(BaseModel):
+    id: int
+    path: str
+    status: str
+    summary: Optional[str] = None
+    error: Optional[str] = None
+    findings: list[FindingOut] = []
+
+
+class ReviewDetailOut(ReviewSummaryOut):
+    notes: Optional[str] = None
+    files: list[ReviewFileOut]
+
+
+class RepositoryUsageOut(BaseModel):
+    repository_id: int
+    full_name: str
+    reviews: int
+
+
+class UsageOut(BaseModel):
+    days: int
+    reviews: int
+    files_reviewed: int
+    findings: SeverityCounts
+    repositories: list[RepositoryUsageOut]

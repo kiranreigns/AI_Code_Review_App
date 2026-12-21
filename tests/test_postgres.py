@@ -288,3 +288,36 @@ def test_a_second_push_is_reviewed_incrementally_and_repeats_are_left_out(sf, ke
     # The same finding is reported both times: posted once, then left out.
     assert len(github.accepted_reviews[0]["comments"]) == 1 and "comments" not in github.accepted_reviews[1]
     assert "not repeated" in github.accepted_reviews[1]["body"]
+
+
+def test_signing_in_and_the_dashboard_queries_work_on_postgres(sf):
+    """Sign-in, access sync, and the grouped dashboard queries, including what one tenant may not see."""
+    from tests.test_accounts import FakeGitHub, make_oauth, seed_review, sign_in
+
+    github = FakeGitHub()
+    app = create_app(sf, embedded_worker=False, github_oauth=make_oauth(github))
+    with TestClient(app) as client:
+        people = {who: sign_in(client, who) for who in ("alice", "bob", "carol")}
+        web = seed_review(sf, "acme/web", severities=("critical", "minor", "minor"))
+        api_review = seed_review(sf, "acme/api", severities=("major",))
+        site = seed_review(sf, "bobco/site", severities=("nit",))
+
+        accounts = client.get("/accounts", headers=people["alice"]).json()
+        assert [(a["login"], a["repository_count"]) for a in accounts] == [("acme", 2)]
+        assert [(a["login"], a["repository_count"]) for a in client.get("/accounts", headers=people["carol"]).json()] \
+            == [("acme", 1)]
+        acme = accounts[0]["id"]
+
+        repos = client.get(f"/accounts/{acme}/repositories", headers=people["alice"]).json()
+        assert [(r["full_name"], r["review_count"], r["can_admin"]) for r in repos] \
+            == [("acme/api", 1, False), ("acme/web", 1, True)]
+        usage = client.get(f"/accounts/{acme}/usage", headers=people["carol"]).json()
+        assert (usage["reviews"], usage["findings"]["minor"]) == (1, 2)
+
+        assert client.get(f"/reviews/{web}", headers=people["alice"]).json()["findings"]["critical"] == 1
+        for who, review in (("carol", api_review), ("alice", site), ("bob", web)):
+            assert client.get(f"/reviews/{review}", headers=people[who]).status_code == 404
+
+        repo_id = repos[1]["id"]
+        assert client.patch(f"/repositories/{repo_id}", json={"auto_review": False}, headers=people["alice"]) \
+            .json()["auto_review"] is False

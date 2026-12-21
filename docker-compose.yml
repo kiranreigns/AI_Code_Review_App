@@ -11,6 +11,11 @@ x-app: &app
       required: false
   environment:
     DATABASE_URL: postgresql+psycopg2://review:review@db:5432/review
+    # The GitHub App key is mounted read-only; this path is inside the container.
+    GITHUB_APP_PRIVATE_KEY_PATH: /run/secrets/github-app.pem
+  volumes:
+    # Host path of the key: set GITHUB_APP_KEY_FILE in .env to use another location.
+    - ${GITHUB_APP_KEY_FILE:-${HOME}/.config/ai-code-review/github-app.pem}:/run/secrets/github-app.pem:ro
   restart: unless-stopped
 
 services:

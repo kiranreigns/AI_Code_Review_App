@@ -20,7 +20,8 @@ from db.models import ApiKey, Base, Changeset, CodeFile
 ROOT = Path(__file__).resolve().parent.parent
 APP_TABLES = {
     "api_keys", "changeset_files", "changesets", "code_files", "commits", "file_commits",
-    "github_installations", "jobs", "repositories", "review_findings", "reviews", "webhook_events",
+    "github_installations", "jobs", "repositories", "repository_access", "review_findings", "reviews",
+    "user_sessions", "users", "webhook_events",
 }
 
 
@@ -322,6 +323,40 @@ def test_the_repo_config_columns_are_added_and_can_be_removed(engine):
         config.attributes["connection"] = conn
         command.downgrade(config, "0007")
     assert not any(has(t, c) for t, c in added) and has("webhook_events", "base_sha")
+
+
+def test_the_accounts_migration_links_old_reviews_to_their_repositories_and_can_be_removed(engine):
+    from alembic import command
+
+    def has(table, column):
+        return column in {c["name"] for c in inspect(engine).get_columns(table)}
+
+    upgrade(engine, "0008")
+    assert not has("webhook_events", "repository_id") and not {"users", "user_sessions"} & tables(engine)
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO github_installations (id, installation_id, account_login, status) "
+                          "VALUES (1, 100, 'acme', 'active'), (2, 200, 'other', 'active')"))
+        conn.execute(text("INSERT INTO repositories (id, installation_id, github_id, full_name) "
+                          "VALUES (1, 1, 11, 'acme/web'), (2, 2, 22, 'other/web')"))
+        conn.execute(text(
+            "INSERT INTO webhook_events (id, delivery_id, event, repo, status, installation_id) VALUES "
+            "(1, 'd1', 'pull_request', 'acme/web', 'fetched', 1),"      # matches repository 1
+            "(2, 'd2', 'pull_request', 'acme/web', 'fetched', 2),"      # same name, another installation
+            "(3, 'd3', 'pull_request', 'acme/web', 'fetched', NULL),"   # a single-repository webhook
+            "(4, 'd4', 'pull_request', 'acme/gone', 'fetched', 1)"      # a repository we have no record of
+        ))
+    upgrade(engine)
+    with engine.connect() as conn:
+        linked = dict(conn.execute(text("SELECT id, repository_id FROM webhook_events")).all())
+        assert linked == {1: 1, 2: None, 3: None, 4: None}
+        assert conn.execute(text("SELECT auto_review FROM repositories WHERE id = 1")).scalar() in (1, True)
+
+    config = migrate._config()
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0008")
+    assert not has("webhook_events", "repository_id") and not has("repositories", "auto_review")
+    assert not {"users", "user_sessions", "repository_access"} & tables(engine)
 
 
 # --- schema checks -------------------------------------------------------------

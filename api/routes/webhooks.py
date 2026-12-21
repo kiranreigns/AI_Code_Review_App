@@ -185,13 +185,20 @@ def github_webhook(
     # event is proof the installation is active, even if its "created" event was missed.
     installation_id = None
     linked_key_id = None
+    repository_id = None
     if payload.installation is not None:
         with transaction(db):
             installation = upsert_installation(db, payload.installation.id, repo.split("/")[0])
             db.flush()
             if payload.repository.id is not None:
-                upsert_repository(db, installation, payload.repository.id, repo, payload.repository.private)
+                repository = upsert_repository(
+                    db, installation, payload.repository.id, repo, payload.repository.private
+                )
+                db.flush()
+                repository_id, reviews_on = repository.id, repository.auto_review
             installation_id, linked_key_id = installation.id, installation.api_key_id
+        if repository_id is not None and not reviews_on:
+            return _ignored("automatic reviews are turned off for this repository")
 
     # Who can read the review through the API: the key linked to the installation,
     # else the server's default key. An installation's reviews run without either.
@@ -229,6 +236,7 @@ def github_webhook(
             changeset_id=changeset.id,
             api_key_id=owner_id,
             installation_id=installation_id,
+            repository_id=repository_id,
             received_at=datetime.now(),
         )
         db.add(record)

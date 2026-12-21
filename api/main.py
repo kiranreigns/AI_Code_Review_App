@@ -16,9 +16,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
-from api.routes import changesets, scan, webhooks
+from api.routes import auth, changesets, dashboard, scan, webhooks
 from core.github_pipeline import build_github_hooks_from_env
 from core.worker import Worker
+from core.accounts import DEFAULT_SESSION_HOURS
+from services.github_oauth import build_oauth_from_env
 from services.github_webhook import MIN_SECRET_CHARS, parse_allowed_repos
 from db.migrate import require_current
 
@@ -70,6 +72,8 @@ def create_app(
     github_allowed_repos=None,
     github_preparer=None,
     github_publisher=None,
+    github_oauth=None,
+    session_hours=None,
 ) -> FastAPI:
     """
     Build the app.
@@ -103,6 +107,11 @@ def create_app(
             worker. Defaults to one built from the GitHub App settings or $GITHUB_TOKEN.
         github_publisher: Posts finished reviews to their pull requests for the
             embedded worker. Defaults to one built from the GitHub App settings.
+        github_oauth: The "Sign in with GitHub" client. Defaults to one built from
+            $GITHUB_CLIENT_ID, $GITHUB_CLIENT_SECRET and $GITHUB_OAUTH_REDIRECT_URI.
+            Without one, signing in answers 503.
+        session_hours: How long a dashboard session lasts. Defaults to
+            $SESSION_TTL_HOURS, then 24.
     """
     if session_factory is None:
         from db.database import SessionLocal
@@ -126,6 +135,15 @@ def create_app(
         github_allowed_repos = parse_allowed_repos(os.getenv("GITHUB_ALLOWED_REPOS", ""))
     else:
         github_allowed_repos = parse_allowed_repos(",".join(github_allowed_repos))
+    if github_oauth is None:
+        github_oauth = build_oauth_from_env()
+    if session_hours is None:
+        try:
+            session_hours = float(os.getenv("SESSION_TTL_HOURS", DEFAULT_SESSION_HOURS))
+        except ValueError:
+            raise ValueError("SESSION_TTL_HOURS must be a number of hours")
+    if not 0 < session_hours <= 24 * 30:
+        raise ValueError("SESSION_TTL_HOURS must be between 0 and 720")
     llm_factory = llm_factory or _default_llm_factory
 
     @asynccontextmanager
@@ -160,9 +178,13 @@ def create_app(
     app.state.github_webhook_secret = github_webhook_secret
     app.state.webhook_key_id = webhook_key_id
     app.state.github_allowed_repos = github_allowed_repos
+    app.state.github_oauth = github_oauth
+    app.state.session_hours = session_hours
     app.include_router(changesets.router)
     app.include_router(scan.router)
     app.include_router(webhooks.router)
+    app.include_router(auth.router)
+    app.include_router(dashboard.router)
 
     @app.middleware("http")
     async def limit_request_size(request: Request, call_next):

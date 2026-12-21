@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, Column, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import BigInteger, Boolean, Column, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, true
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import relationship
 
@@ -163,6 +163,9 @@ class WebhookEvent(Base):
   # The GitHub App installation the delivery came from. Null for a webhook set
   # up on a single repository (reviewed with GITHUB_TOKEN instead).
   installation_id = Column(Integer, ForeignKey('github_installations.id'), index=True)
+  # The repository the pull request belongs to (GitHub App deliveries only). The
+  # dashboard finds a user's reviews through this.
+  repository_id = Column(Integer, ForeignKey('repositories.id'), index=True)
   received_at = Column(DateTime)
   # Posting the review back to the pull request (GitHub App installations only):
   # null (not posted yet) -> posted | failed | skipped. review_error holds the
@@ -204,5 +207,45 @@ class Repository(Base):
   full_name = Column(String, nullable=False, index=True)  # owner/name
   private = Column(Boolean)
   removed_at = Column(DateTime)  # set when access was taken away
+  # Turned off in the dashboard: pull requests are then not reviewed.
+  auto_review = Column(Boolean, nullable=False, default=True, server_default=true())
   created_at = Column(DateTime, default=datetime.now)
   installation = relationship('GitHubInstallation', back_populates='repositories')
+
+
+class User(Base):
+  """A person who signed in to the dashboard with GitHub."""
+  __tablename__ = 'users'
+  id = Column(Integer, primary_key=True)
+  github_id = Column(BigInteger, nullable=False, unique=True)  # stays the same when the login changes
+  login = Column(String, nullable=False)
+  name = Column(String)
+  avatar_url = Column(String)
+  created_at = Column(DateTime, default=datetime.now)
+  last_login_at = Column(DateTime)
+
+
+class UserSession(Base):
+  """A dashboard sign-in. Only a hash of the session token is stored (UTC times)."""
+  __tablename__ = 'user_sessions'
+  id = Column(Integer, primary_key=True)
+  user_id = Column(Integer, ForeignKey('users.id'), nullable=False, index=True)
+  token_hash = Column(String, nullable=False, unique=True)
+  created_at = Column(DateTime, nullable=False)
+  expires_at = Column(DateTime, nullable=False)
+  last_used_at = Column(DateTime)
+  revoked_at = Column(DateTime)
+
+
+class RepositoryAccess(Base):
+  """A repository a user could open on GitHub when they last signed in.
+
+  This is the boundary between tenants: the dashboard shows a user only the
+  repositories listed here.
+  """
+  __tablename__ = 'repository_access'
+  __table_args__ = (UniqueConstraint('user_id', 'repository_id', name='uq_repository_access'),)
+  id = Column(Integer, primary_key=True)
+  user_id = Column(Integer, ForeignKey('users.id'), nullable=False, index=True)
+  repository_id = Column(Integer, ForeignKey('repositories.id'), nullable=False, index=True)
+  admin = Column(Boolean, nullable=False, default=False)  # GitHub's admin permission on the repository
