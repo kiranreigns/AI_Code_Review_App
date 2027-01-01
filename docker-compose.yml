@@ -1,7 +1,7 @@
 # Local stack: Postgres, a one-off migration, the API and a worker.
 #   cp .env.example .env    # then fill in OPENAI_API_KEY and anything else you need
 #   docker compose up --build
-# The API is on http://localhost:8000. Scale workers with: docker compose up --scale worker=3
+# The API is on http://localhost:8000 and the dashboard on http://localhost:3000. Scale workers with: docker compose up --scale worker=3
 
 x-app: &app
   build: .
@@ -60,6 +60,24 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
+
+  web:
+    build:
+      context: ./web
+      args:
+        NEXT_PUBLIC_GITHUB_APP_URL: ${NEXT_PUBLIC_GITHUB_APP_URL:-}
+    image: ai-code-review-web:local
+    ports:
+      # If something else already uses port 3000, set WEB_PORT (and WEB_PUBLIC_URL) in .env.
+      - "${WEB_PORT:-3000}:3000"
+    environment:
+      API_URL: http://api:8000
+      # The address people open the dashboard at. GITHUB_OAUTH_REDIRECT_URI must be this plus /auth/callback.
+      WEB_PUBLIC_URL: ${WEB_PUBLIC_URL:-http://localhost:3000}
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
 
 volumes:
   pgdata:

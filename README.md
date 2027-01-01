@@ -17,6 +17,7 @@ Reviews code changes with an OpenAI model. It can work from a git repository (sc
 - **API keys**: every API route needs a key. Each key sees only its own changesets.
 - **Durable job queue**: submitted reviews run in separate worker processes. Queued work survives restarts, and a job whose worker crashes is picked up by another worker.
 - **Per-repository settings**: a `.ai-review.yaml` file sets which paths are reviewed, extra instructions for the model, and the lowest severity to post.
+- **Web dashboard** (`web/`): sign in with GitHub, then browse repositories, each pull request's reviews and their findings (filter by severity), switch automatic reviews on or off, and see usage.
 - **Accounts and dashboard API**: people sign in with GitHub and see only the repositories they can open on GitHub: their reviews, findings and usage, plus a per-repository switch for automatic reviews.
 - **GitHub App**: install the App on an account, and opening or pushing to a pull request queues a review of its changed files automatically. The review is posted on the pull request as line comments with one-click suggestions, plus a check run. A webhook on a single repository with a personal token works too.
 
@@ -68,12 +69,13 @@ cp .env.example .env          # fill in OPENAI_API_KEY and anything else you nee
 docker compose up --build
 ```
 
-This starts Postgres, runs the migrations once (the `migrate` service exits when done), then starts the API on http://localhost:8000 and one worker. Create an API key inside the API container:
+This starts Postgres, runs the migrations once (the `migrate` service exits when done), then starts the API on http://localhost:8000, one worker, and the dashboard on http://localhost:3000. Create an API key inside the API container:
 
 ```bash
 docker compose exec api python main.py api-key create my-script
 ```
 
+- **The dashboard** (`web` service) needs sign-in set up (see "Dashboard API and sign-in"), and its address must match `GITHUB_OAUTH_REDIRECT_URI`: that is `WEB_PUBLIC_URL` plus `/auth/callback`. If port 3000 is taken on your machine, set `WEB_PORT` and `WEB_PUBLIC_URL` in `.env` (for example `3200` and `http://localhost:3200`), and use the same address in the GitHub App's Callback URL. `NEXT_PUBLIC_GITHUB_APP_URL` (the App's install page) is read when the image is built, so rebuild after changing it.
 - Run more workers with `docker compose up --scale worker=3`. With Postgres, workers can safely share the queue.
 - Compose sets `DATABASE_URL` to its own Postgres and ignores the one in `.env`. Data is kept in the `pgdata` volume. `docker compose down --volumes` deletes it.
 - The image runs as a non-root user and can't modify its own code. It is the same image for every role: the default command starts the API, `python main.py worker` starts a worker, and `python main.py db upgrade` migrates. In production, run `db upgrade` as a deploy step before starting the API and workers, like the `migrate` service does.
@@ -466,6 +468,8 @@ While `auto_review` is off for a repository, its pull requests are acknowledged 
 │   └── db_setup.py           # sample data for testing file sync
 ├── migrations/               # Alembic environment and versions/
 ├── alembic.ini
+├── web/                      # the dashboard: Next.js, TypeScript, Tailwind, TanStack Query (see web/README.md)
+├── scripts/export_openapi.py # writes web/openapi.json, which the dashboard's types are generated from
 ├── services/
 │   ├── openai_setup.py       # builds the OpenAI client from the environment
 │   ├── llm_client.py         # LLMClient: prompt, retries, backoff, error types
@@ -516,6 +520,8 @@ uv run ruff check .      # lint
 
 The suite uses a fake model and a fake GitHub, so it makes no API calls.
 
+The dashboard has its own checks, run from `web/`: `npm run lint`, `npm run typecheck`, and `npm run test:e2e` (Playwright, against a mock API, including the whole GitHub sign-in round trip). A backend test fails when `web/openapi.json` no longer matches the API.
+
 `tests/test_postgres.py` covers what SQLite can't: migrations on Postgres, foreign keys when deleting, and several workers claiming jobs at once. It is skipped unless `TEST_DATABASE_URL` points at a Postgres database. That database is **wiped** before each test:
 
 ```bash
@@ -541,6 +547,10 @@ TEST_DATABASE_URL=postgresql+psycopg2://postgres:test@localhost:55432/postgres u
 - **Little of this has run against real GitHub.** A full review and an incremental review (a second push) were each posted on one small pull request. That the incremental review leaves out findings already posted, `.ai-review.yaml` and the dashboard sign-in are tested with a faked GitHub only.
 - **Dashboard access is as fresh as the last sign-in.** If someone loses access to a repository on GitHub, they keep seeing its reviews until their session ends (24 hours by default) and they sign in again. Lower `SESSION_TTL_HOURS` to tighten this.
 - **Sign-in has no rate limit yet.** `POST /auth/github/exchange` accepts any number of attempts. Put a limit in front of a public deployment. Rate limiting is planned for the hardening step.
+- **The dashboard has not been used with real GitHub sign-in yet.** Its browser tests run against a mock API that behaves like this one, and the sign-in flow is tested with a stand-in for GitHub's approval page. It needs the App's client secret and callback URL (see "Dashboard API and sign-in").
+- **Times are read as UTC.** The API stores times without a zone, and the dashboard assumes UTC, which is right when the API runs in Docker. An API run directly on a machine in another time zone shows times shifted by the difference.
+- **Finding text is plain text.** The model's explanations are shown as written, not rendered as Markdown. Suggested code is shown in a code block.
+- **The dashboard follows the system's light or dark setting.** There is no toggle.
 - **Usage is counts only.** Token use and cost per account are not measured yet.
 - **The config is read on every review.** One extra GitHub request per review, with no caching. A change to the file applies from the next review, and does not re-review open pull requests.
 - **Instructions are trusted as the maintainers' words.** Anyone who can push to the default branch can steer the reviews of that repository through `instructions`. They can't change the reply format, and the model's text still can't notify people.
