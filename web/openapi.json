@@ -456,6 +456,50 @@
         "title": "HTTPValidationError",
         "type": "object"
       },
+      "InstallationTargetOut": {
+        "description": "An account the user could install the GitHub App on.",
+        "properties": {
+          "avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avatar Url"
+          },
+          "github_id": {
+            "title": "Github Id",
+            "type": "integer"
+          },
+          "installed": {
+            "title": "Installed",
+            "type": "boolean"
+          },
+          "login": {
+            "title": "Login",
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "User",
+              "Organization"
+            ],
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "github_id",
+          "login",
+          "type",
+          "installed"
+        ],
+        "title": "InstallationTargetOut",
+        "type": "object"
+      },
       "RepositoryOut": {
         "properties": {
           "auto_review": {
@@ -1907,6 +1951,95 @@
         "summary": "Health",
         "tags": [
           "meta"
+        ]
+      }
+    },
+    "/installation-targets": {
+      "get": {
+        "description": "Where the user could install the App: their account, then their organizations as of the last\nsign-in. GitHub may not reveal every private membership, so the list can be incomplete.",
+        "operationId": "list_installation_targets_installation_targets_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/InstallationTargetOut"
+                  },
+                  "title": "Response List Installation Targets Installation Targets Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Installation Targets",
+        "tags": [
+          "dashboard"
+        ]
+      }
+    },
+    "/installation-targets/url": {
+      "get": {
+        "description": "GitHub's page for choosing repositories. Without a target, GitHub asks for the account first.",
+        "operationId": "installation_url_installation_targets_url_get",
+        "parameters": [
+          {
+            "description": "A github_id from /installation-targets",
+            "in": "query",
+            "name": "target",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "A github_id from /installation-targets",
+              "title": "Target"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthorizeUrlOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Installation Url",
+        "tags": [
+          "dashboard"
         ]
       }
     },

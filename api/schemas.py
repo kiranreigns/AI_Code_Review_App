@@ -179,6 +179,15 @@ class SessionOut(BaseModel):
     user: UserOut
 
 
+class InstallationTargetOut(BaseModel):
+    """An account the user could install the GitHub App on."""
+    github_id: int
+    login: str
+    type: Literal["User", "Organization"]
+    avatar_url: Optional[str] = None
+    installed: bool  # as far as this user can see
+
+
 class AccountOut(BaseModel):
     """A GitHub account (person or organization) that installed the App, as far as the user can see it."""
     id: int

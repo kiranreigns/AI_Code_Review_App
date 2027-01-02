@@ -432,6 +432,8 @@ At sign-in the API asks GitHub, as the user, which installations and repositorie
 | --- | --- |
 | `GET /me` | The signed-in user |
 | `GET /accounts` | GitHub accounts (people or organizations) with repositories the user can open |
+| `GET /installation-targets` | Where the user could install the App: their account and organizations, as of the last sign-in. GitHub may leave out private memberships |
+| `GET /installation-targets/url` | GitHub's page for choosing repositories (`target`: a `github_id` from the list) |
 | `GET /accounts/{id}/repositories` | Their repositories, with `auto_review`, `can_admin`, review count and last review |
 | `PATCH /repositories/{id}` | `{"auto_review": false}` stops automatic reviews. Needs admin access to the repository on GitHub |
 | `GET /repositories/{id}/reviews` | A repository's reviews, newest first (`pr_number`, `limit`, `offset`), with finding counts by severity |

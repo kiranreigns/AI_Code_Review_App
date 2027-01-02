@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, Column, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, true
+from sqlalchemy import JSON, BigInteger, Boolean, Column, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, true
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import relationship
 
@@ -224,6 +224,8 @@ class User(Base):
   login = Column(String, nullable=False)
   name = Column(String)
   avatar_url = Column(String)
+  # [{"id", "login", "avatar_url"}] as of the last sign-in: where they could install the App.
+  organizations = Column(JSON)
   created_at = Column(DateTime, default=datetime.now)
   last_login_at = Column(DateTime)
 

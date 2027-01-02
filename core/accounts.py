@@ -123,9 +123,19 @@ def sign_in(db: Session, oauth: GitHubOAuth, code: str, hours: float = DEFAULT_S
     """
     github_token = oauth.exchange_code(code)
     profile = oauth.profile(github_token)
-    granted = oauth.granted_installations(github_token)  # the GitHub token is not kept after this
+    # The GitHub token is not kept after these two.
+    granted = oauth.granted_installations(github_token)
+
+    organizations = {o["id"]: o for o in oauth.organizations(github_token, profile.login)}
+    for grant in granted:  # where it is installed already, which the lists above can leave out
+        if grant.account_type == "Organization" and grant.account_id is not None:
+            organizations.setdefault(
+                grant.account_id,
+                {"id": grant.account_id, "login": grant.account_login, "avatar_url": grant.account_avatar},
+            )
 
     user = upsert_user(db, profile)
+    user.organizations = list(organizations.values())
     sync_access(db, user, granted)
     session, token = create_session(db, user, hours)
     db.query(UserSession).filter(UserSession.expires_at < utcnow() - KEEP_EXPIRED_SESSIONS).delete(
