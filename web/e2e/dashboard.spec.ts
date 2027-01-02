@@ -143,6 +143,34 @@ test.describe("repositories", () => {
   });
 });
 
+test.describe("finding your way", () => {
+  test.beforeEach(async ({ page }) => {
+    await signedIn(page);
+  });
+
+  test("the command menu jumps to a repository from the keyboard", async ({ page }) => {
+    await page.goto("/usage");
+    await expect(page.getByTestId("user-login")).toHaveText("alice");
+    await page.keyboard.press("Control+k");
+    const menu = page.getByRole("dialog", { name: "Jump to" });
+    await expect(menu.getByRole("button", { name: "acme/api" })).toBeVisible();
+    await page.keyboard.type("api");
+    await expect(menu.getByRole("button")).toHaveCount(1);
+    await page.keyboard.press("Enter");
+    await expect(page).toHaveURL(/\/repos\/2$/);
+    await expect(menu).toHaveCount(0);
+  });
+
+  test("the repository search narrows the list", async ({ page }) => {
+    await page.goto("/");
+    await page.getByLabel("Find a repository").fill("API");
+    await expect(page.getByRole("link", { name: "acme/api" })).toBeVisible();
+    await expect(page.getByRole("link", { name: "acme/web" })).toHaveCount(0);
+    await page.getByLabel("Find a repository").fill("zzz");
+    await expect(page.getByText("No matching repositories")).toBeVisible();
+  });
+});
+
 test.describe("reviews", () => {
   test.beforeEach(async ({ page }) => {
     await signedIn(page);

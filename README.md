@@ -581,7 +581,7 @@ TEST_DATABASE_URL=postgresql+psycopg2://postgres:test@localhost:55432/postgres u
 - **Comments are limited only while waiting.** Each installation has a cap on unanswered comments, but no hourly or cost limit until the hardening step.
 - **Times are read as UTC.** The API stores times without a zone, and the dashboard assumes UTC, which is right when the API runs in Docker. An API run directly on a machine in another time zone shows times shifted by the difference.
 - **Finding text is plain text.** The model's explanations are shown as written, not rendered as Markdown. Suggested code is shown in a code block.
-- **The dashboard follows the system's light or dark setting.** There is no toggle.
+- **The dashboard starts dark**, whatever the system's setting. The sun and moon button switches it, per browser.
 - **Usage is counts only.** Token use and cost per account are not measured yet.
 - **The config is read on every review.** One extra GitHub request per review, with no caching. A change to the file applies from the next review, and does not re-review open pull requests.
 - **Instructions are trusted as the maintainers' words.** Anyone who can push to the default branch can steer the reviews of that repository through `instructions`. They can't change the reply format, and the model's text still can't notify people.
