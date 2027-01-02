@@ -187,10 +187,10 @@ def test_create_check_run_reports_a_completed_check():
     import json
 
     seen, client = recording(httpx.Response(201, json={"id": 8}))
-    assert client.create_check_run("octo/app", "c" * 40, "AI Code Review", "neutral", "title", "summary") == {"id": 8}
+    assert client.create_check_run("octo/app", "c" * 40, "CodeHorse", "neutral", "title", "summary") == {"id": 8}
     assert seen[0].url.path == "/repos/octo/app/check-runs"
     assert json.loads(seen[0].content) == {
-        "name": "AI Code Review", "head_sha": "c" * 40, "status": "completed", "conclusion": "neutral",
+        "name": "CodeHorse", "head_sha": "c" * 40, "status": "completed", "conclusion": "neutral",
         "output": {"title": "title", "summary": "summary"},
     }
 

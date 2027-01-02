@@ -1,8 +1,11 @@
 "use client";
 
+import { Search } from "lucide-react";
 import Link from "next/link";
-import { Suspense } from "react";
-import { AccountPicker, installUrl, useSelectedAccount } from "@/components/account-picker";
+import { Suspense, useState } from "react";
+import { installUrl, useSelectedAccount } from "@/components/account-picker";
+import { Overview } from "@/components/overview";
+import { PageHeader } from "@/components/page-header";
 import { EmptyState, ErrorBox, LoadingRows } from "@/components/states";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -13,24 +16,27 @@ import { timeAgo } from "@/lib/time";
 function RepositoryRow({ repo }: { repo: Schemas["RepositoryOut"] }) {
   const setAutoReview = useSetAutoReview();
   return (
-    <TableRow>
-      <TableCell>
-        <Link href={`/repos/${repo.id}`} className="font-medium hover:underline">
+    <TableRow className="group relative">
+      <TableCell className="py-3 pl-4 sm:pl-6">
+        {/* The link covers the row, so the whole row opens the repository. */}
+        <Link href={`/repos/${repo.id}`} className="font-medium after:absolute after:inset-0 group-hover:underline">
           {repo.full_name}
         </Link>
-        {repo.private && <span className="ml-2 text-xs text-muted-foreground">private</span>}
       </TableCell>
-      <TableCell className="tabular-nums">{repo.review_count}</TableCell>
-      <TableCell className="text-muted-foreground">{timeAgo(repo.last_review_at)}</TableCell>
-      <TableCell className="text-right">
-        <Switch
-          aria-label={`Review pull requests in ${repo.full_name} automatically`}
-          checked={repo.auto_review}
-          disabled={!repo.can_admin || setAutoReview.isPending}
-          onCheckedChange={(checked) => setAutoReview.mutate({ id: repo.id, autoReview: checked })}
-        />
+      <TableCell className="text-muted-foreground max-md:hidden">{repo.private ? "Private" : "Public"}</TableCell>
+      <TableCell className="text-right tabular-nums">{repo.review_count}</TableCell>
+      <TableCell className="text-muted-foreground max-sm:hidden">{timeAgo(repo.last_review_at)}</TableCell>
+      <TableCell className="pr-4 text-right sm:pr-6">
+        <div className="relative z-10 inline-block">
+          <Switch
+            aria-label={`Review pull requests in ${repo.full_name} automatically`}
+            checked={repo.auto_review}
+            disabled={!repo.can_admin || setAutoReview.isPending}
+            onCheckedChange={(checked) => setAutoReview.mutate({ id: repo.id, autoReview: checked })}
+          />
+        </div>
         {setAutoReview.isError && (
-          <p role="alert" className="mt-1 text-xs text-red-600">
+          <p role="alert" className="mt-1 text-xs text-destructive">
             {setAutoReview.error.message}
           </p>
         )}
@@ -43,61 +49,105 @@ function Repositories() {
   const accounts = useAccounts();
   const account = useSelectedAccount(accounts.data);
   const repos = useRepositories(account?.id);
+  const [search, setSearch] = useState("");
 
-  if (accounts.isPending) return <LoadingRows />;
+  if (accounts.isPending)
+    return (
+      <div className="p-6">
+        <LoadingRows />
+      </div>
+    );
   if (accounts.isError) return <ErrorBox error={accounts.error} retry={() => accounts.refetch()} />;
   if (accounts.data.length === 0) {
     const url = installUrl();
     return (
-      <EmptyState title="No repositories yet">
-        Install the GitHub App on an account to start getting reviews.
-        {url && (
-          <>
-            {" "}
-            <a className="underline" href={url}>
-              Install the app
-            </a>
-            .
-          </>
-        )}
-        <br />
-        You will see only the repositories you can open on GitHub, and what you see is refreshed each time you sign in.
-      </EmptyState>
+      <div className="p-6">
+        <EmptyState title="No repositories yet">
+          Install the GitHub App on an account to start getting reviews.
+          {url && (
+            <>
+              {" "}
+              <a className="underline" href={url}>
+                Install the app
+              </a>
+              .
+            </>
+          )}
+          <br />
+          You will see only the repositories you can open on GitHub, and what you see is refreshed each time you sign in.
+        </EmptyState>
+      </div>
     );
   }
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-2xl font-semibold">Repositories</h1>
-        <AccountPicker accounts={accounts.data} selected={account} />
-      </div>
+    <>
+      <PageHeader
+        actions={
+          <label className="relative">
+            <span className="sr-only">Find a repository</span>
+            <Search className="pointer-events-none absolute top-2 left-2.5 size-4 text-muted-foreground" aria-hidden="true" />
+            <input
+              type="search"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              placeholder="Find a repository"
+              className="h-8 w-56 rounded-md border bg-card pr-3 pl-8 text-sm"
+            />
+          </label>
+        }
+      >
+        <h1 className="text-base font-semibold">Repositories</h1>
+      </PageHeader>
       {repos.isPending ? (
-        <LoadingRows />
+        <div className="p-6">
+          <LoadingRows />
+        </div>
       ) : repos.isError ? (
-        <ErrorBox error={repos.error} retry={() => repos.refetch()} />
+        <div className="p-6">
+          <ErrorBox error={repos.error} retry={() => repos.refetch()} />
+        </div>
       ) : (
         <>
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Repository</TableHead>
-                <TableHead>Reviews</TableHead>
-                <TableHead>Last review</TableHead>
-                <TableHead className="text-right">Automatic reviews</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {repos.data.map((repo) => (
-                <RepositoryRow key={repo.id} repo={repo} />
-              ))}
-            </TableBody>
-          </Table>
-          <p className="text-xs text-muted-foreground">
-            Only people with admin access to a repository on GitHub can change its automatic reviews.
-          </p>
+          {account && <Overview accountId={account.id} repos={repos.data} />}
+          <RepositoryList repos={repos.data} search={search} />
         </>
       )}
+    </>
+  );
+}
+
+function RepositoryList({ repos, search }: { repos: Schemas["RepositoryOut"][]; search: string }) {
+  const wanted = search.trim().toLowerCase();
+  const shown = repos.filter((r) => r.full_name.toLowerCase().includes(wanted));
+  if (shown.length === 0) {
+    return (
+      <div className="p-6">
+        <EmptyState title="No matching repositories">Try a shorter part of the name.</EmptyState>
+      </div>
+    );
+  }
+  return (
+    <div className="animate-appear">
+      <Table>
+        <TableHeader>
+          <TableRow className="text-xs hover:bg-transparent">
+            <TableHead className="pl-4 sm:pl-6">Repository</TableHead>
+            <TableHead className="max-md:hidden">Visibility</TableHead>
+            <TableHead className="text-right">Reviews</TableHead>
+            <TableHead className="max-sm:hidden">Last review</TableHead>
+            <TableHead className="pr-4 text-right sm:pr-6">Automatic reviews</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody className="border-b">
+          {shown.map((repo) => (
+            <RepositoryRow key={repo.id} repo={repo} />
+          ))}
+        </TableBody>
+      </Table>
+      <p className="px-4 py-3 text-xs text-muted-foreground sm:px-6">
+        Only people with admin access to a repository on GitHub can change its automatic reviews.
+      </p>
     </div>
   );
 }

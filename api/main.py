@@ -179,7 +179,7 @@ def create_app(
             worker.stop()
             thread.join(timeout=10)
 
-    app = FastAPI(title="AI Code Review API", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="CodeHorse API", version="0.2.0", lifespan=lifespan)
     app.state.session_factory = session_factory
     app.state.max_active_per_key = max_active_per_key
     app.state.scan_roots = (

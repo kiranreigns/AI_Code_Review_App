@@ -5,16 +5,17 @@ import { cn } from "@/lib/utils";
 export const SEVERITIES = ["critical", "major", "minor", "nit"] as const;
 export type Severity = (typeof SEVERITIES)[number];
 
-const SEVERITY_STYLE: Record<Severity, string> = {
-  critical: "bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300",
-  major: "bg-orange-100 text-orange-800 dark:bg-orange-950 dark:text-orange-300",
-  minor: "bg-yellow-100 text-yellow-800 dark:bg-yellow-950 dark:text-yellow-300",
-  nit: "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300",
+export const SEVERITY_FILL: Record<Severity, string> = {
+  critical: "bg-severity-critical",
+  major: "bg-severity-major",
+  minor: "bg-severity-minor",
+  nit: "bg-severity-nit",
 };
 
 export function SeverityBadge({ severity, count }: { severity: Severity; count?: number }) {
   return (
-    <Badge variant="secondary" className={cn("border-transparent capitalize", SEVERITY_STYLE[severity])}>
+    <Badge variant="outline" className="gap-1.5 rounded-md capitalize">
+      <span aria-hidden="true" className={cn("size-1.5 rounded-full", SEVERITY_FILL[severity])} />
       {count !== undefined ? `${count} ${severity}` : severity}
     </Badge>
   );
@@ -33,20 +34,21 @@ export function FindingCounts({ counts }: { counts: Schemas["ReviewSummaryOut"][
   );
 }
 
-const STATUS: Record<string, { label: string; style: string }> = {
-  completed: { label: "Reviewed", style: "bg-green-100 text-green-800 dark:bg-green-950 dark:text-green-300" },
-  partial: { label: "Partly reviewed", style: "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300" },
-  failed: { label: "Failed", style: "bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300" },
-  pending: { label: "Queued", style: "bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300" },
-  running: { label: "In progress", style: "bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300" },
-  cancelled: { label: "Cancelled", style: "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300" },
+const STATUS: Record<string, { label: string; dot: string }> = {
+  completed: { label: "Reviewed", dot: "bg-added" },
+  partial: { label: "Partly reviewed", dot: "bg-severity-minor" },
+  failed: { label: "Failed", dot: "bg-severity-critical" },
+  pending: { label: "Queued", dot: "bg-muted-foreground" },
+  running: { label: "In progress", dot: "bg-severity-major animate-pulse" },
+  cancelled: { label: "Cancelled", dot: "bg-muted-foreground" },
 };
 
 export function StatusBadge({ status }: { status: string }) {
-  const known = STATUS[status] ?? { label: status, style: STATUS.cancelled.style };
+  const known = STATUS[status] ?? { label: status, dot: STATUS.cancelled.dot };
   return (
-    <Badge variant="secondary" className={cn("border-transparent", known.style)}>
+    <span className="inline-flex items-center gap-2 text-sm whitespace-nowrap">
+      <span aria-hidden="true" className={cn("size-2 rounded-full", known.dot)} />
       {known.label}
-    </Badge>
+    </span>
   );
 }

@@ -430,7 +430,7 @@ def build_prompt(request: ChatRequest, slug: str, context: str) -> str:
     # A random tag on the delimiters: text inside can't guess it, so it can't
     # pretend the data has ended and start giving instructions.
     tag = secrets.token_hex(8)
-    return f"""You are an AI code reviewer answering a comment in a GitHub pull request discussion.
+    return f"""You are CodeHorse, an AI code reviewer, answering a comment in a GitHub pull request discussion.
 You reviewed this pull request earlier.
 
 How to answer:

@@ -74,6 +74,8 @@ services:
       API_URL: http://api:8000
       # The address people open the dashboard at. GITHUB_OAUTH_REDIRECT_URI must be this plus /auth/callback.
       WEB_PUBLIC_URL: ${WEB_PUBLIC_URL:-http://localhost:3000}
+      # Shown in the product page's examples ("@name review").
+      GITHUB_APP_SLUG: ${GITHUB_APP_SLUG:-}
     depends_on:
       api:
         condition: service_healthy

@@ -27,7 +27,7 @@ export default defineConfig({
       url: `${WEB}/login`,
       reuseExistingServer: !process.env.CI,
       timeout: 240_000,
-      env: { API_URL: `http://localhost:${API_PORT}`, WEB_PUBLIC_URL: WEB },
+      env: { API_URL: `http://localhost:${API_PORT}`, WEB_PUBLIC_URL: WEB, GITHUB_APP_SLUG: "codehorse-test" },
     },
   ],
 });

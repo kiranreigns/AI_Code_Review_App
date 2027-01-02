@@ -1,6 +1,8 @@
 import type { Metadata } from "next";
 import { buttonVariants } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { GitHubMark } from "@/components/github-mark";
+import { Logo } from "@/components/logo";
+import { SampleReview } from "@/components/sample-review";
 import { cn } from "@/lib/utils";
 
 export const metadata: Metadata = { title: "Sign in" };
@@ -17,27 +19,32 @@ export default async function LoginPage({ searchParams }: PageProps<"/login">) {
   const { error } = await searchParams;
   const message = typeof error === "string" ? (MESSAGES[error] ?? MESSAGES.unavailable) : undefined;
   return (
-    <main className="flex min-h-screen items-center justify-center p-6">
-      <Card className="w-full max-w-sm">
-        <CardHeader>
-          <CardTitle className="text-xl">AI Code Review</CardTitle>
-          <CardDescription>Sign in to see the reviews of your pull requests.</CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          {message && (
-            <p role="alert" className="rounded-lg bg-red-100 px-3 py-2 text-sm text-red-800 dark:bg-red-950 dark:text-red-300">
-              {message}
-            </p>
-          )}
-          {/* A plain link: the sign-in starts on the server and leaves for GitHub. */}
-          <a href="/auth/login" className={cn(buttonVariants({ size: "lg" }), "w-full")}>
-            Sign in with GitHub
-          </a>
-          <p className="text-xs text-muted-foreground">
-            You will see only the repositories you can open on GitHub.
+    <main className="grid min-h-screen lg:grid-cols-[minmax(0,1fr)_26rem]">
+      <div className="relative isolate flex flex-col items-center justify-center gap-10 p-8 max-lg:hidden">
+        <div aria-hidden="true" className="pixel-glow absolute inset-0 -z-10" />
+        <h2 className="max-w-2xl text-center text-4xl leading-tight font-semibold xl:text-5xl">Catch it in review, before it ships.</h2>
+        <SampleReview />
+      </div>
+      <div className="flex flex-col items-center justify-center gap-6 bg-sidebar px-8 py-12 text-center lg:border-l">
+        <a href="/welcome" aria-label="About CodeHorse">
+          <Logo className="size-14" />
+        </a>
+        <div className="space-y-1.5">
+          <h1 className="text-xl font-semibold">Sign in to CodeHorse</h1>
+          <p className="text-sm text-muted-foreground">See the reviews of your pull requests.</p>
+        </div>
+        {message && (
+          <p role="alert" className="animate-appear w-full max-w-xs rounded-md border border-destructive/60 px-3 py-2 text-sm">
+            {message}
           </p>
-        </CardContent>
-      </Card>
+        )}
+        {/* A plain link: the sign-in starts on the server and leaves for GitHub. */}
+        <a href="/auth/login" className={cn(buttonVariants({ size: "lg" }), "h-10 w-full max-w-xs gap-2")}>
+          <GitHubMark />
+          Sign in with GitHub
+        </a>
+        <p className="max-w-xs text-xs text-muted-foreground">You will see only the repositories you can open on GitHub.</p>
+      </div>
     </main>
   );
 }

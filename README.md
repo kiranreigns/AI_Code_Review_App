@@ -1,4 +1,4 @@
-# AI Code Review App
+# CodeHorse
 
 Reviews code changes with an OpenAI model. It can work from a git repository (scan it, then review its commits from the command line) or as an HTTP API that accepts diffs and reviews them in the background.
 
@@ -386,7 +386,7 @@ min_severity: minor           # critical | major | minor | nit. Findings below t
 **Posting the review to the pull request** (GitHub App only). When the review finishes, the worker posts it:
 
 - **One pull request review** on the reviewed commit. Its body has the finding counts and a summary per file. Each finding with a line is a comment on that line, and a finding with replacement code becomes a GitHub *suggestion* the author can apply with one click. Findings about a whole file, and any beyond the 50 most serious, are listed in the body.
-- **One check run** named "AI Code Review" with the counts by severity. Its result is `success`, or `neutral` when there are critical or major findings. It never fails the commit.
+- **One check run** named "CodeHorse" with the counts by severity. Its result is `success`, or `neutral` when there are critical or major findings. It never fails the commit.
 - The review is always a plain comment. It never approves and never requests changes.
 
 Each event shows what happened in `review_status`: `posted`, `failed`, `skipped`, or `null` while it hasn't been posted yet. `review_error` has the reason and `review_url` links to the review.
@@ -581,7 +581,7 @@ TEST_DATABASE_URL=postgresql+psycopg2://postgres:test@localhost:55432/postgres u
 - **Comments are limited only while waiting.** Each installation has a cap on unanswered comments, but no hourly or cost limit until the hardening step.
 - **Times are read as UTC.** The API stores times without a zone, and the dashboard assumes UTC, which is right when the API runs in Docker. An API run directly on a machine in another time zone shows times shifted by the difference.
 - **Finding text is plain text.** The model's explanations are shown as written, not rendered as Markdown. Suggested code is shown in a code block.
-- **The dashboard follows the system's light or dark setting.** There is no toggle.
+- **The dashboard starts dark**, whatever the system's setting. The sun and moon button switches it, per browser.
 - **Usage is counts only.** Token use and cost per account are not measured yet.
 - **The config is read on every review.** One extra GitHub request per review, with no caching. A change to the file applies from the next review, and does not re-review open pull requests.
 - **Instructions are trusted as the maintainers' words.** Anyone who can push to the default branch can steer the reviews of that repository through `instructions`. They can't change the reply format, and the model's text still can't notify people.

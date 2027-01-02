@@ -21,10 +21,10 @@ export function AccountPicker({
   const params = useSearchParams();
   if (accounts.length < 2) return null;
   return (
-    <label className="flex items-center gap-2 text-sm">
-      <span className="text-muted-foreground">Account</span>
+    <label className="flex min-w-36 items-center text-sm md:w-full">
+      <span className="sr-only">Account</span>
       <select
-        className="h-8 rounded-lg border bg-background px-2 text-sm"
+        className="h-9 w-full rounded-md border bg-card px-2 text-sm font-medium"
         value={selected?.id}
         onChange={(event) => {
           const next = new URLSearchParams(params.toString());
