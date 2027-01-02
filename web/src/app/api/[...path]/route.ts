@@ -8,6 +8,7 @@ const ID = "[1-9][0-9]{0,9}";
 const ALLOWED: { pattern: RegExp; methods: string[] }[] = [
   { pattern: /^me$/, methods: ["GET"] },
   { pattern: /^accounts$/, methods: ["GET"] },
+  { pattern: /^installation-targets$/, methods: ["GET"] },
   { pattern: new RegExp(`^accounts/${ID}/(repositories|usage)$`), methods: ["GET"] },
   { pattern: new RegExp(`^repositories/${ID}$`), methods: ["GET", "PATCH"] },
   { pattern: new RegExp(`^repositories/${ID}/reviews$`), methods: ["GET"] },

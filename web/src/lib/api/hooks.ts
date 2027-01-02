@@ -8,6 +8,7 @@ export const REVIEWS_PAGE_SIZE = 20;
 export const keys = {
   me: ["me"] as const,
   accounts: ["accounts"] as const,
+  installationTargets: ["installation-targets"] as const,
   repositories: (accountId: number) => ["repositories", "account", accountId] as const,
   repository: (id: number) => ["repositories", "one", id] as const,
   reviews: (repositoryId: number) => ["reviews", "repository", repositoryId] as const,
@@ -21,6 +22,10 @@ export function useMe() {
 
 export function useAccounts() {
   return useQuery({ queryKey: keys.accounts, queryFn: () => unwrap(api.GET("/accounts")) });
+}
+
+export function useInstallationTargets() {
+  return useQuery({ queryKey: keys.installationTargets, queryFn: () => unwrap(api.GET("/installation-targets")) });
 }
 
 export function useRepositories(accountId: number | undefined) {

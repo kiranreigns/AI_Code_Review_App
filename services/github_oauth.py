@@ -5,10 +5,11 @@ while the person signs in, to learn who they are and which repositories they can
 open, and is then dropped. It is never stored or logged.
 """
 
+import logging
 import os
 from dataclasses import dataclass, field
 from typing import Optional
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 import httpx
 
@@ -23,6 +24,8 @@ from services.github_client import (
     send,
     GitHubRateLimited,
 )
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_WEB_URL = "https://github.com"
 PER_PAGE = 100
@@ -43,6 +46,8 @@ class GrantedInstallation:
     installation_id: int
     account_login: str
     account_type: Optional[str]
+    account_id: Optional[int] = None
+    account_avatar: Optional[str] = None
     repositories: list[GrantedRepository] = field(default_factory=list)
 
 
@@ -119,6 +124,26 @@ class GitHubOAuth:
             avatar_url=_text(data.get("avatar_url"), 500),
         )
 
+    def organizations(self, token: str, login: str) -> list[dict]:
+        """
+        The person's organizations, as far as GitHub shows them: what their token reveals, plus
+        their public memberships. It only makes a list more helpful, so a failure gives fewer
+        entries rather than stopping the sign-in.
+        """
+        found: dict[int, dict] = {}
+        for path in ("/user/orgs", f"/users/{quote(login, safe='')}/orgs"):
+            try:
+                items = self._get_json(token, path, {"per_page": PER_PAGE})
+            except (GitHubError, GitHubTransientError) as e:
+                logger.info("Could not list organizations from %s: %s", path.split("/")[1], type(e).__name__)
+                continue
+            for item in items if isinstance(items, list) else []:
+                if isinstance(item, dict) and _is_id(item.get("id")) and _text(item.get("login"), 100):
+                    found[item["id"]] = {
+                        "id": item["id"], "login": item["login"][:100], "avatar_url": _text(item.get("avatar_url"), 500),
+                    }
+        return list(found.values())
+
     def granted_installations(self, token: str) -> list[GrantedInstallation]:
         """The installations of this App the person can use, with the repositories they can open in each."""
         granted = []
@@ -142,6 +167,8 @@ class GitHubOAuth:
                 installation_id=installation_id,
                 account_login=str(account["login"])[:100],
                 account_type=_text(account.get("type"), 30),
+                account_id=account["id"] if _is_id(account.get("id")) else None,
+                account_avatar=_text(account.get("avatar_url"), 500),
                 repositories=repos,
             ))
         return granted
@@ -159,16 +186,19 @@ class GitHubOAuth:
         return items
 
     def _get(self, token: str, path: str, params: Optional[dict] = None) -> dict:
+        data = self._get_json(token, path, params)
+        if not isinstance(data, dict):
+            raise GitHubError("GitHub returned an unexpected answer")
+        return data
+
+    def _get_json(self, token: str, path: str, params: Optional[dict] = None):
         response = send(self._http, "GET", path, params=params, headers=api_headers(token))
         status = response.status_code
         if status == 200:
             try:
-                data = response.json()
+                return response.json()
             except ValueError as e:
                 raise GitHubError("GitHub returned an unreadable answer") from e
-            if not isinstance(data, dict):
-                raise GitHubError("GitHub returned an unexpected answer")
-            return data
         if status in (401, 403) and not is_rate_limited(response):
             raise GitHubAuthError("GitHub rejected the user's token")
         if is_rate_limited(response):

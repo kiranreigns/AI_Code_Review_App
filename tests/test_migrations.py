@@ -487,3 +487,24 @@ def test_alembic_command_line_upgrades_and_reports_no_drift(tmp_path):
     assert head_revision() in cur.stderr + cur.stdout
     check = run_alembic(tmp_path, "check")  # fails if the models and migrations disagree
     assert check.returncode == 0, check.stderr + check.stdout
+
+
+def test_the_organizations_migration_keeps_users_and_can_be_removed(engine):
+    from alembic import command
+
+    def columns():
+        return {c["name"] for c in inspect(engine).get_columns("users")}
+
+    upgrade(engine, "0010")
+    assert "organizations" not in columns()
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO users (id, github_id, login) VALUES (1, 5, 'alice')"))
+    upgrade(engine)
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT login, organizations FROM users")).one() == ("alice", None)
+    config = migrate._config()
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0010")
+        assert conn.execute(text("SELECT login FROM users")).scalar() == "alice"
+    assert "organizations" not in columns()

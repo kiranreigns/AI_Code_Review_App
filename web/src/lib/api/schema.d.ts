@@ -234,6 +234,47 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/installation-targets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Installation Targets
+         * @description Where the user could install the App: their account, then their organizations as of the last
+         *     sign-in. GitHub may not reveal every private membership, so the list can be incomplete.
+         */
+        get: operations["list_installation_targets_installation_targets_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/installation-targets/url": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Installation Url
+         * @description GitHub's page for choosing repositories. Without a target, GitHub asks for the account first.
+         */
+        get: operations["installation_url_installation_targets_url_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/me": {
         parameters: {
             query?: never;
@@ -517,6 +558,25 @@ export interface components {
         HTTPValidationError: {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
+        };
+        /**
+         * InstallationTargetOut
+         * @description An account the user could install the GitHub App on.
+         */
+        InstallationTargetOut: {
+            /** Avatar Url */
+            avatar_url?: string | null;
+            /** Github Id */
+            github_id: number;
+            /** Installed */
+            installed: boolean;
+            /** Login */
+            login: string;
+            /**
+             * Type
+             * @enum {string}
+             */
+            type: "User" | "Organization";
         };
         /** RepositoryOut */
         RepositoryOut: {
@@ -1139,6 +1199,58 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    list_installation_targets_installation_targets_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InstallationTargetOut"][];
+                };
+            };
+        };
+    };
+    installation_url_installation_targets_url_get: {
+        parameters: {
+            query?: {
+                /** @description A github_id from /installation-targets */
+                target?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuthorizeUrlOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

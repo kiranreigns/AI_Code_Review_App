@@ -8,10 +8,7 @@ FROM node:22-alpine AS build
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
-# Read by the browser code, so it is fixed when the image is built.
-ARG NEXT_PUBLIC_GITHUB_APP_URL=""
-ENV NEXT_PUBLIC_GITHUB_APP_URL=$NEXT_PUBLIC_GITHUB_APP_URL \
-    NEXT_OUTPUT=standalone \
+ENV NEXT_OUTPUT=standalone \
     NEXT_TELEMETRY_DISABLED=1
 RUN npm run build
 

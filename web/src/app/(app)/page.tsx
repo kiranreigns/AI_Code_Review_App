@@ -1,12 +1,14 @@
 "use client";
 
-import { Search } from "lucide-react";
+import { Plus, Search } from "lucide-react";
 import Link from "next/link";
 import { Suspense, useState } from "react";
-import { installUrl, useSelectedAccount } from "@/components/account-picker";
+import { AccountChooser } from "@/components/account-chooser";
+import { useSelectedAccount } from "@/components/account-picker";
 import { Overview } from "@/components/overview";
 import { PageHeader } from "@/components/page-header";
 import { EmptyState, ErrorBox, LoadingRows } from "@/components/states";
+import { buttonVariants } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import type { Schemas } from "@/lib/api/client";
@@ -45,6 +47,15 @@ function RepositoryRow({ repo }: { repo: Schemas["RepositoryOut"] }) {
   );
 }
 
+/** What someone may see is read from GitHub at sign-in, so signing in again brings it up to date. */
+function RefreshLink() {
+  return (
+    <a href="/auth/login" className="text-foreground underline underline-offset-2">
+      Refresh from GitHub
+    </a>
+  );
+}
+
 function Repositories() {
   const accounts = useAccounts();
   const account = useSelectedAccount(accounts.data);
@@ -59,23 +70,12 @@ function Repositories() {
     );
   if (accounts.isError) return <ErrorBox error={accounts.error} retry={() => accounts.refetch()} />;
   if (accounts.data.length === 0) {
-    const url = installUrl();
     return (
-      <div className="p-6">
-        <EmptyState title="No repositories yet">
-          Install the GitHub App on an account to start getting reviews.
-          {url && (
-            <>
-              {" "}
-              <a className="underline" href={url}>
-                Install the app
-              </a>
-              .
-            </>
-          )}
-          <br />
-          You will see only the repositories you can open on GitHub, and what you see is refreshed each time you sign in.
-        </EmptyState>
+      <div className="mx-auto max-w-xl space-y-6 px-4 py-10">
+        <AccountChooser />
+        <p className="text-center text-sm text-muted-foreground">
+          Already did this? <RefreshLink />
+        </p>
       </div>
     );
   }
@@ -84,17 +84,23 @@ function Repositories() {
     <>
       <PageHeader
         actions={
-          <label className="relative">
-            <span className="sr-only">Find a repository</span>
-            <Search className="pointer-events-none absolute top-2 left-2.5 size-4 text-muted-foreground" aria-hidden="true" />
-            <input
-              type="search"
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              placeholder="Find a repository"
-              className="h-8 w-56 rounded-md border bg-card pr-3 pl-8 text-sm"
-            />
-          </label>
+          <div className="flex items-center gap-2">
+            <label className="relative">
+              <span className="sr-only">Find a repository</span>
+              <Search className="pointer-events-none absolute top-2 left-2.5 size-4 text-muted-foreground" aria-hidden="true" />
+              <input
+                type="search"
+                value={search}
+                onChange={(event) => setSearch(event.target.value)}
+                placeholder="Find a repository"
+                className="h-8 w-36 rounded-md border bg-card pr-3 pl-8 text-sm sm:w-56"
+              />
+            </label>
+            <Link href="/setup" className={buttonVariants()}>
+              <Plus aria-hidden="true" />
+              <span className="max-sm:sr-only">Add repository</span>
+            </Link>
+          </div>
         }
       >
         <h1 className="text-base font-semibold">Repositories</h1>
@@ -146,7 +152,8 @@ function RepositoryList({ repos, search }: { repos: Schemas["RepositoryOut"][]; 
         </TableBody>
       </Table>
       <p className="px-4 py-3 text-xs text-muted-foreground sm:px-6">
-        Only people with admin access to a repository on GitHub can change its automatic reviews.
+        Only people with admin access to a repository on GitHub can change its automatic reviews. Missing one?{" "}
+        <RefreshLink />
       </p>
     </div>
   );

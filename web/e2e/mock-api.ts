@@ -80,12 +80,13 @@ function usage(days: number): S["UsageOut"] {
   };
 }
 
-const state = { patches: [] as { id: number; auto_review: boolean }[], loggedOut: 0, exchanged: 0, hits: 0 };
+const state = { patches: [] as { id: number; auto_review: boolean }[], loggedOut: 0, exchanged: 0, hits: 0, installTarget: null as string | null };
 function reset() {
   state.patches = [];
   state.loggedOut = 0;
   state.exchanged = 0;
   state.hits = 0;
+  state.installTarget = null;
   repositories[1].auto_review = true;
 }
 
@@ -117,6 +118,13 @@ const server = createServer(async (req, res) => {
     return res.end();
   }
 
+  // A stand-in for GitHub's install page, which comes back to the Setup URL.
+  if (path === "/mock-github/install") {
+    state.installTarget = url.searchParams.get("target");
+    res.writeHead(302, { location: `${WEB}/auth/login?installation_id=7&setup_action=install` });
+    return res.end();
+  }
+
   if (path === "/auth/github/url") {
     const wanted = url.searchParams.get("state") ?? "";
     if (!/^[A-Za-z0-9._~-]{16,200}$/.test(wanted)) return send(res, 422, { detail: [] });
@@ -130,7 +138,9 @@ const server = createServer(async (req, res) => {
     return send(res, 200, { token: TOKEN, token_type: "bearer", expires_at: expires, user } satisfies S["SessionOut"]);
   }
 
-  const signedIn = req.headers.authorization === `Bearer ${TOKEN}`;
+  // Someone who signed in but has not installed the App anywhere.
+  const isNew = req.headers.authorization === "Bearer crs_new";
+  const signedIn = isNew || req.headers.authorization === `Bearer ${TOKEN}`;
   if (path === "/auth/logout" && method === "POST") {
     if (!signedIn) return send(res, 401, { detail: "Not signed in, or the session has expired" });
     state.loggedOut += 1;
@@ -139,7 +149,21 @@ const server = createServer(async (req, res) => {
   if (!signedIn) return send(res, 401, { detail: "Not signed in, or the session has expired" });
 
   if (path === "/me") return send(res, 200, user);
-  if (path === "/accounts") return send(res, 200, accounts);
+  if (path === "/accounts") return send(res, 200, isNew ? [] : accounts);
+
+  if (path === "/installation-targets") {
+    const targets: S["InstallationTargetOut"][] = [
+      { github_id: 1, login: "alice", type: "User", avatar_url: null, installed: !isNew },
+      { github_id: 900, login: "acme", type: "Organization", avatar_url: null, installed: !isNew },
+      { github_id: 901, login: "newco", type: "Organization", avatar_url: null, installed: false },
+    ];
+    return send(res, 200, targets);
+  }
+  if (path === "/installation-targets/url") {
+    const target = url.searchParams.get("target");
+    if (target === "1") return send(res, 503, { detail: "The GitHub App is not set up on this server" });
+    return send(res, 200, { url: `http://localhost:${PORT}/mock-github/install?target=${target ?? "none"}` } satisfies S["AuthorizeUrlOut"]);
+  }
 
   let m = path.match(/^\/accounts\/(\d+)\/repositories$/);
   if (m) {

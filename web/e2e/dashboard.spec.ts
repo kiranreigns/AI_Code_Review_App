@@ -19,6 +19,7 @@ async function mockState(page: Page) {
     loggedOut: number;
     exchanged: number;
     hits: number;
+    installTarget: string | null;
   }>;
 }
 
@@ -107,6 +108,62 @@ test.describe("signing in", () => {
     await page.goto("/");
     await expect(page).toHaveURL(/\/login$/);
   });
+});
+
+test.describe("choosing repositories", () => {
+  test("a new person picks an organization, chooses on GitHub, and comes back to the list", async ({ page }) => {
+    await signedIn(page, "crs_new");
+    await page.goto("/");
+    await expect(page.getByRole("radio", { name: /alice/ })).toBeChecked();
+    await page.getByRole("radio", { name: /newco/ }).check();
+    await page.getByRole("button", { name: "Continue" }).click();
+    await expect(page.getByRole("link", { name: "acme/web" })).toBeVisible();
+    await expect(page).toHaveURL(`${WEB}/`);
+    const state = await mockState(page);
+    expect([state.installTarget, state.exchanged]).toEqual(["901", 1]);
+  });
+
+  test("adding another starts at the first account not connected yet", async ({ page }) => {
+    await signedIn(page);
+    await page.goto("/");
+    await page.getByRole("link", { name: "Add repository" }).click();
+    await expect(page.getByRole("heading", { name: "Where are your repositories?" })).toBeVisible();
+    await expect(page.getByRole("radio", { name: /newco/ })).toBeChecked();
+    await expect(page.getByText("Organization, already connected")).toBeVisible();
+  });
+
+  test("an organization that isn't listed can be found on GitHub", async ({ page }) => {
+    await signedIn(page);
+    await page.goto("/setup");
+    await page.getByRole("link", { name: "Find another organization on GitHub" }).click();
+    await expect(page).toHaveURL(`${WEB}/`);
+    expect((await mockState(page)).installTarget).toBe("none");
+  });
+
+  test("when GitHub's page can't be opened, the person is told", async ({ page }) => {
+    await signedIn(page);
+    await page.goto("/auth/install?target=1");
+    await expect(page).toHaveURL(/\/setup\?error=unavailable$/);
+    await expect(alertWith(page, "could not be opened")).toBeVisible();
+  });
+
+  test("it needs a session", async ({ request }) => {
+    for (const path of ["/setup", "/auth/install"]) {
+      const response = await request.get(path, { maxRedirects: 0 });
+      expect(response.headers().location, path).toMatch(/\/login$/);
+    }
+  });
+
+  for (const query of ["code=someone-elses&installation_id=7&setup_action=install", "installation_id=7&setup_action=update"]) {
+    test(`arriving from GitHub without our state starts a fresh sign-in: ${query}`, async ({ page }) => {
+      const first = await page.request.get(`/auth/callback?${query}`, { maxRedirects: 0 });
+      expect(first.headers().location).toBe(`${WEB}/auth/login`);
+      expect((await mockState(page)).exchanged).toBe(0); // the code in the address was not used
+      await page.goto(`/auth/callback?${query}`);
+      await expect(page).toHaveURL(`${WEB}/`);
+      await expect(page.getByTestId("user-login")).toHaveText("alice");
+    });
+  }
 });
 
 test.describe("the product page", () => {

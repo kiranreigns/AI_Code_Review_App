@@ -77,7 +77,7 @@ This starts Postgres, runs the migrations once (the `migrate` service exits when
 docker compose exec api python main.py api-key create my-script
 ```
 
-- **The dashboard** (`web` service) needs sign-in set up (see "Dashboard API and sign-in"), and its address must match `GITHUB_OAUTH_REDIRECT_URI`: that is `WEB_PUBLIC_URL` plus `/auth/callback`. If port 3000 is taken on your machine, set `WEB_PORT` and `WEB_PUBLIC_URL` in `.env` (for example `3200` and `http://localhost:3200`), and use the same address in the GitHub App's Callback URL. `NEXT_PUBLIC_GITHUB_APP_URL` (the App's install page) is read when the image is built, so rebuild after changing it.
+- **The dashboard** (`web` service) needs sign-in set up (see "Dashboard API and sign-in"), and its address must match `GITHUB_OAUTH_REDIRECT_URI`: that is `WEB_PUBLIC_URL` plus `/auth/callback`. If port 3000 is taken on your machine, set `WEB_PORT` and `WEB_PUBLIC_URL` in `.env` (for example `3200` and `http://localhost:3200`), and use the same address in the GitHub App's Callback URL.
 - Run more workers with `docker compose up --scale worker=3`. With Postgres, workers can safely share the queue.
 - Compose sets `DATABASE_URL` to its own Postgres and ignores the one in `.env`. Data is kept in the `pgdata` volume. `docker compose down --volumes` deletes it.
 - The image runs as a non-root user and can't modify its own code. It is the same image for every role: the default command starts the API, `python main.py worker` starts a worker, and `python main.py db upgrade` migrates. In production, run `db upgrade` as a deploy step before starting the API and workers, like the `migrate` service does.
@@ -417,6 +417,8 @@ GITHUB_OAUTH_REDIRECT_URI=http://localhost:3000/auth/callback   # exactly the Ca
 # SESSION_TTL_HOURS=24
 ```
 
+**Bring people back after they choose repositories:** in the App's settings, set the **Setup URL** to the web app's `/auth/login` and tick **Redirect on update**. GitHub then returns them to the dashboard after installing the App and after changing its repositories, with the list up to date. Leave **Request user authorization (OAuth) during installation** unticked: it turns the Setup URL off. The web app never trusts the `installation_id` GitHub puts in the address: what someone may see always comes from GitHub, asked with their own sign-in.
+
 Without them the sign-in routes answer 503 and everything else keeps working.
 
 **The sign-in flow.** The browser never calls this API to sign in. The web app's server does:
@@ -432,6 +434,8 @@ At sign-in the API asks GitHub, as the user, which installations and repositorie
 | --- | --- |
 | `GET /me` | The signed-in user |
 | `GET /accounts` | GitHub accounts (people or organizations) with repositories the user can open |
+| `GET /installation-targets` | Where the user could install the App: their account and organizations, as of the last sign-in. GitHub may leave out private memberships |
+| `GET /installation-targets/url` | GitHub's page for choosing repositories (`target`: a `github_id` from the list) |
 | `GET /accounts/{id}/repositories` | Their repositories, with `auto_review`, `can_admin`, review count and last review |
 | `PATCH /repositories/{id}` | `{"auto_review": false}` stops automatic reviews. Needs admin access to the repository on GitHub |
 | `GET /repositories/{id}/reviews` | A repository's reviews, newest first (`pr_number`, `limit`, `offset`), with finding counts by severity |

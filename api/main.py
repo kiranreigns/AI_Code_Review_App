@@ -16,7 +16,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
-from api.routes import auth, changesets, dashboard, scan, webhooks
+from api.routes import auth, changesets, dashboard, installations, scan, webhooks
 from core.github_pipeline import build_github_hooks_from_env
 from core.worker import Worker
 from core.accounts import DEFAULT_SESSION_HOURS
@@ -77,6 +77,7 @@ def create_app(
     github_oauth=None,
     session_hours=None,
     github_app_slug=None,
+    github_app=None,
 ) -> FastAPI:
     """
     Build the app.
@@ -117,6 +118,8 @@ def create_app(
             $SESSION_TTL_HOURS, then 24.
         github_app_slug: The App's URL name, which people mention ("@name") to talk
             to the bot. Defaults to $GITHUB_APP_SLUG. Without it comments are ignored.
+        github_app: Asked for the App's URL name when github_app_slug isn't set, to link
+            to its install page. Defaults to one built from the GitHub App settings.
     """
     if session_factory is None:
         from db.database import SessionLocal
@@ -192,11 +195,13 @@ def create_app(
     app.state.github_oauth = github_oauth
     app.state.session_hours = session_hours
     app.state.github_app_slug = github_app_slug
+    app.state.github_app = github_app
     app.include_router(changesets.router)
     app.include_router(scan.router)
     app.include_router(webhooks.router)
     app.include_router(auth.router)
     app.include_router(dashboard.router)
+    app.include_router(installations.router)
 
     @app.middleware("http")
     async def limit_request_size(request: Request, call_next):
