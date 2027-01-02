@@ -62,9 +62,16 @@ def _fence(text: str) -> str:
     return "`" * max(3, longest + 1)
 
 
+def finding_marker(finding_id: int) -> str:
+    """A hidden tag in a line comment, so a reply in its thread can be matched to the finding."""
+    return f"<!-- ai-code-review finding:{finding_id} -->"
+
+
 def comment_body(finding: ReviewFinding) -> str:
     """One finding as a comment on its line, with a suggestion GitHub can apply in one click."""
     parts = [f"**{plain(finding.title)}**", f"_{finding.severity} · {finding.category}_"]
+    if finding.id is not None:
+        parts.insert(0, finding_marker(finding.id))
     if finding.body:
         parts.append(plain(finding.body))
     if finding.suggestion is not None:

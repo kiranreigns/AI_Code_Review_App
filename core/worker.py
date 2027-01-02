@@ -13,6 +13,7 @@ import uuid
 from typing import Callable, Optional
 
 from core.changeset_review import LeaseLost, run_changeset_review
+from core.chat import run_chat_request
 from core import job_queue
 
 logger = logging.getLogger(__name__)
@@ -32,6 +33,7 @@ class Worker:
         lease_seconds: float = job_queue.DEFAULT_LEASE_SECONDS,
         prepare: Optional[Callable] = None,
         publish: Optional[Callable] = None,
+        chat: Optional[Callable] = None,
     ):
         if poll_interval <= 0 or lease_seconds <= 0:
             raise ValueError("poll_interval and lease_seconds must be > 0")
@@ -42,6 +44,7 @@ class Worker:
         self.lease_seconds = lease_seconds
         self.prepare = prepare  # fills in a changeset's files before review (see core/github_pipeline.py)
         self.publish = publish  # posts a finished review somewhere (see core/github_publisher.py)
+        self.chat = chat  # answers pull request comments (see core/chat.py)
         self._stop = threading.Event()
 
     def process_one(self) -> bool:
@@ -51,18 +54,23 @@ class Worker:
             job = job_queue.claim_next(session, self.worker_id, self.lease_seconds)
             if job is None:
                 return False
-            job_id, changeset_id = job.id, job.changeset_id
-            logger.info("Worker %s took job %s (changeset %s, attempt %d)",
-                        self.worker_id, job_id, changeset_id, job.attempts)
+            job_id, changeset_id, chat_request_id = job.id, job.changeset_id, job.chat_request_id
+            is_chat = job.kind == "chat"
+            logger.info("Worker %s took job %s (%s %s, attempt %d)", self.worker_id, job_id,
+                        "chat request" if is_chat else "changeset",
+                        chat_request_id if is_chat else changeset_id, job.attempts)
             try:
-                run_changeset_review(
-                    changeset_id,
-                    self.session_factory,
-                    self.llm_factory,
-                    heartbeat=lambda: self._heartbeat(job_id),
-                    prepare=self.prepare,
-                    publish=self.publish,
-                )
+                if is_chat:
+                    run_chat_request(chat_request_id, self.session_factory, self.llm_factory, self.chat)
+                else:
+                    run_changeset_review(
+                        changeset_id,
+                        self.session_factory,
+                        self.llm_factory,
+                        heartbeat=lambda: self._heartbeat(job_id),
+                        prepare=self.prepare,
+                        publish=self.publish,
+                    )
             except LeaseLost:
                 logger.warning("Worker %s lost the lease on job %s", self.worker_id, job_id)
             except Exception as e:

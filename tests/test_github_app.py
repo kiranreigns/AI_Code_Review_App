@@ -788,7 +788,11 @@ def test_cli_check_confirms_working_credentials(no_app_env, keypair, capsys, mon
 
     monkeypatch.setattr(module, "build_app_from_env", lambda: FakeGitHubApp().app(keypair[0]))
     assert cli.main(["github", "check"]) == 0
-    assert "my-review-app" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "my-review-app" in out and "GITHUB_APP_SLUG=my-review-app" in out
+    monkeypatch.setenv("GITHUB_APP_SLUG", "@My-Review-App")
+    assert cli.main(["github", "check"]) == 0
+    assert "GITHUB_APP_SLUG" not in capsys.readouterr().out
     rejecting = GitHubApp("99", keypair[0], base_url="https://api.test",
                           transport=httpx.MockTransport(lambda r: httpx.Response(401)))
     monkeypatch.setattr(module, "build_app_from_env", lambda: rejecting)

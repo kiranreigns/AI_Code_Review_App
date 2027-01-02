@@ -12,6 +12,7 @@ from services.github_client import is_valid_repo_name
 MIN_SECRET_CHARS = 16
 REVIEWED_ACTIONS = ("opened", "synchronize", "reopened", "ready_for_review")
 INSTALLATION_EVENTS = ("installation", "installation_repositories")
+COMMENT_EVENTS = ("issue_comment", "pull_request_review_comment")
 MAX_LISTED_REPOSITORIES = 5000  # far above what GitHub sends in one delivery
 
 _SHA = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -131,6 +132,50 @@ class InstallationPayload(BaseModel):
 
 
 PullRequestPayload.model_rebuild()
+
+
+class _CommentUser(BaseModel):
+    login: str = Field(min_length=1, max_length=100)
+    type: Optional[str] = Field(default=None, max_length=30)  # "Bot" for apps
+
+
+class _Comment(BaseModel):
+    id: int = Field(gt=0)
+    body: str = ""
+    user: _CommentUser
+    author_association: Optional[str] = Field(default=None, max_length=40)
+    # Line comments only:
+    in_reply_to_id: Optional[int] = Field(default=None, gt=0)
+    path: Optional[str] = Field(default=None, max_length=1000)
+    line: Optional[int] = None
+    original_line: Optional[int] = None
+    diff_hunk: Optional[str] = None
+
+    @field_validator("body", mode="before")
+    @classmethod
+    def body_text(cls, v):
+        return v if isinstance(v, str) else ""
+
+
+class _Issue(BaseModel):
+    number: int = Field(gt=0)
+    user: Optional[_CommentUser] = None
+    pull_request: Optional[dict] = None  # present when the "issue" is a pull request
+
+
+class _CommentedPullRequest(BaseModel):
+    number: int = Field(gt=0)
+    user: Optional[_CommentUser] = None
+
+
+class CommentPayload(BaseModel):
+    """An `issue_comment` or `pull_request_review_comment` delivery. Everything else is ignored."""
+    action: str
+    comment: _Comment
+    repository: _Repository
+    installation: Optional[_InstallationRef] = None
+    issue: Optional[_Issue] = None  # issue_comment
+    pull_request: Optional[_CommentedPullRequest] = None  # pull_request_review_comment
 
 
 def repo_allowed(full_name: str, patterns: list[str]) -> bool:

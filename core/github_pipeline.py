@@ -16,7 +16,7 @@ from core.changeset_validation import MAX_FILES, MAX_TOTAL_DIFF_BYTES, FileChang
 from core.changeset_review import PrepareFailed
 from core.repo_config import CONFIG_PATH, MAX_CONFIG_BYTES, RepoConfig
 from core.repo_config import load as load_config
-from db.models import Changeset, ChangesetFile, WebhookEvent
+from db.models import Changeset, ChangesetFile, RepositoryPreference, WebhookEvent
 from services.github_app import GitHubApp, build_app_from_env
 from services.github_client import (
     DEFAULT_API_URL,
@@ -171,6 +171,21 @@ def fetch_everything(client: GitHubClient, event: WebhookEvent, previous_sha: Op
     return download
 
 
+def team_preferences(session: Session, repository_id: Optional[int]) -> Optional[str]:
+    """What the maintainers asked the bot to remember, as a block for the review prompt."""
+    if repository_id is None:
+        return None
+    rows = (
+        session.query(RepositoryPreference.text)
+        .filter(RepositoryPreference.repository_id == repository_id, RepositoryPreference.removed_at.is_(None))
+        .order_by(RepositoryPreference.id)
+        .all()
+    )
+    if not rows:
+        return None
+    return "Preferences the maintainers asked for in pull request discussions:\n" + "\n".join(f"- {t}" for (t,) in rows)
+
+
 class GitHubPreparer:
     """
     Fills in a webhook changeset's files just before it is reviewed.
@@ -206,10 +221,11 @@ class GitHubPreparer:
             wanted = [i for i in download.items if not isinstance(i.get("filename"), str) or config.reviews(i["filename"])]
             left_out = len(download.items) - len(wanted)
             chosen, skipped = select_reviewable_files(wanted)
+            preferences = team_preferences(session, event.repository_id)
             for f in chosen:
                 changeset.files.append(ChangesetFile(
                     path=f.path, diff_text=f.diff, pr_diff_text=download.pr_patches.get(f.path),
-                    instructions=config.instructions_for(f.path) or None,
+                    instructions="\n\n".join(filter(None, [config.instructions_for(f.path), preferences])) or None,
                 ))
             notes = describe_skips(skipped)
             if not chosen:

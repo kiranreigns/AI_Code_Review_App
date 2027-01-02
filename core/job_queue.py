@@ -16,7 +16,7 @@ from typing import Optional
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
 
-from db.models import Changeset, ChangesetFile, Job
+from db.models import Changeset, ChangesetFile, ChatRequest, Job
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +35,20 @@ def enqueue(session: Session, changeset_id: int, max_attempts: int = 3) -> Job:
     """Add a job. Doesn't commit, so it can share a transaction with the changeset."""
     job = Job(
         changeset_id=changeset_id,
+        status="queued",
+        attempts=0,
+        max_attempts=max_attempts,
+        created_at=utcnow(),
+    )
+    session.add(job)
+    return job
+
+
+def enqueue_chat(session: Session, chat_request_id: int, max_attempts: int = 3) -> Job:
+    """Add a job that answers a pull request comment. Doesn't commit."""
+    job = Job(
+        kind="chat",
+        chat_request_id=chat_request_id,
         status="queued",
         attempts=0,
         max_attempts=max_attempts,
@@ -151,13 +165,22 @@ def retry_or_fail(session: Session, job: Job, worker_id: str, error: str) -> str
 
 
 def _give_up(session: Session, job: Job, error: str, now: datetime) -> None:
-    """Fail the job and make sure its changeset doesn't stay unfinished forever."""
+    """Fail the job and make sure what it was working on doesn't stay unfinished forever."""
     message = f"review could not be completed: {error}"
     session.execute(
         update(Job)
         .where(Job.id == job.id)
         .values(status="failed", finished_at=now, lease_expires_at=None, last_error=error[:2000])
     )
+    if job.kind == "chat":
+        session.execute(
+            update(ChatRequest)
+            .where(ChatRequest.id == job.chat_request_id, ChatRequest.status == "queued")
+            .values(status="failed", outcome=error[:2000], finished_at=now)
+        )
+        session.commit()
+        logger.error("Job %s failed permanently: %s", job.id, error)
+        return
     session.execute(
         update(ChangesetFile)
         .where(ChangesetFile.changeset_id == job.changeset_id, ChangesetFile.status == "pending")
