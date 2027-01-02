@@ -129,9 +129,10 @@ def test_a_finished_review_is_posted_as_one_pull_request_review(client, sf, keyp
     assert request.url.path == "/repos/octo/app/pulls/7/reviews"
     assert token == "ghs_token_1"  # the installation's token, not a personal one
     assert payload["commit_id"] == SHA and payload["event"] == "COMMENT"
+    # Each line comment carries the finding's id, hidden, so a reply can be matched to it.
     assert payload["comments"] == [{
         "path": "a.py", "side": "RIGHT", "line": 2,
-        "body": "**Problem here**\n\n_major · bug_\n\nBecause.",
+        "body": "<!-- ai-code-review finding:1 -->\n\n**Problem here**\n\n_major · bug_\n\nBecause.",
     }]
     body = payload["body"]
     assert body.startswith("## AI Code Review")

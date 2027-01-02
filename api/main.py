@@ -20,6 +20,8 @@ from api.routes import auth, changesets, dashboard, scan, webhooks
 from core.github_pipeline import build_github_hooks_from_env
 from core.worker import Worker
 from core.accounts import DEFAULT_SESSION_HOURS
+from core.chat import build_chat_handler
+from core.chat_intake import valid_slug
 from services.github_oauth import build_oauth_from_env
 from services.github_webhook import MIN_SECRET_CHARS, parse_allowed_repos
 from db.migrate import require_current
@@ -74,6 +76,7 @@ def create_app(
     github_publisher=None,
     github_oauth=None,
     session_hours=None,
+    github_app_slug=None,
 ) -> FastAPI:
     """
     Build the app.
@@ -112,6 +115,8 @@ def create_app(
             Without one, signing in answers 503.
         session_hours: How long a dashboard session lasts. Defaults to
             $SESSION_TTL_HOURS, then 24.
+        github_app_slug: The App's URL name, which people mention ("@name") to talk
+            to the bot. Defaults to $GITHUB_APP_SLUG. Without it comments are ignored.
     """
     if session_factory is None:
         from db.database import SessionLocal
@@ -144,6 +149,11 @@ def create_app(
             raise ValueError("SESSION_TTL_HOURS must be a number of hours")
     if not 0 < session_hours <= 24 * 30:
         raise ValueError("SESSION_TTL_HOURS must be between 0 and 720")
+    if github_app_slug is None:
+        github_app_slug = os.getenv("GITHUB_APP_SLUG", "")
+    github_app_slug = github_app_slug.strip().lstrip("@").lower()
+    if github_app_slug and not valid_slug(github_app_slug):
+        raise ValueError("GITHUB_APP_SLUG must be the App's URL name, for example my-review-bot")
     llm_factory = llm_factory or _default_llm_factory
 
     @asynccontextmanager
@@ -159,6 +169,7 @@ def create_app(
             worker = Worker(
                 session_factory, llm_factory, poll_interval=worker_poll_interval,
                 prepare=preparer, publish=publisher,
+                chat=build_chat_handler(getattr(preparer, "app", None), github_app_slug, app.state.max_active_per_key),
             )
             thread = threading.Thread(target=worker.run_forever, name="embedded-worker", daemon=True)
             thread.start()
@@ -180,6 +191,7 @@ def create_app(
     app.state.github_allowed_repos = github_allowed_repos
     app.state.github_oauth = github_oauth
     app.state.session_hours = session_hours
+    app.state.github_app_slug = github_app_slug
     app.include_router(changesets.router)
     app.include_router(scan.router)
     app.include_router(webhooks.router)

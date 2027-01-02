@@ -217,6 +217,107 @@ class GitHubClient:
             payload["comments"] = comments
         return self._send_json("POST", f"/repos/{repo}/pulls/{number}/reviews", payload)
 
+    # --- conversations on a pull request ---------------------------------------
+
+    def pull_request(self, repo: str, number: int) -> dict:
+        self._check_target(repo, number)
+        data = self._get_json(f"/repos/{repo}/pulls/{number}", params={})
+        if not isinstance(data, dict):
+            raise GitHubError("GitHub returned an unexpected answer")
+        return data
+
+    def review_comment(self, repo: str, comment_id: int) -> dict:
+        """One comment on a line of a pull request's diff."""
+        if not is_valid_repo_name(repo):
+            raise GitHubError("invalid repository name")
+        self._check_id(comment_id)
+        data = self._get_json(f"/repos/{repo}/pulls/comments/{comment_id}", params={})
+        if not isinstance(data, dict):
+            raise GitHubError("GitHub returned an unexpected answer")
+        return data
+
+    def list_review_comments(self, repo: str, number: int, max_pages: int = 3) -> list[dict]:
+        """Comments on lines of the pull request's diff, newest first."""
+        self._check_target(repo, number)
+        return self._list(f"/repos/{repo}/pulls/{number}/comments", max_pages,
+                          {"sort": "created", "direction": "desc"})
+
+    def list_issue_comments(self, repo: str, number: int, since: Optional[str] = None,
+                            max_pages: int = 3) -> list[dict]:
+        """Comments in the pull request's conversation, oldest first, optionally only those updated since a time."""
+        self._check_target(repo, number)
+        return self._list(f"/repos/{repo}/issues/{number}/comments", max_pages, {"since": since} if since else {})
+
+    def create_issue_comment(self, repo: str, number: int, body: str) -> dict:
+        self._check_target(repo, number)
+        return self._send_json("POST", f"/repos/{repo}/issues/{number}/comments", {"body": body})
+
+    def reply_to_review_comment(self, repo: str, number: int, comment_id: int, body: str) -> dict:
+        """Reply in a line thread. comment_id is the thread's first comment."""
+        self._check_target(repo, number)
+        self._check_id(comment_id)
+        return self._send_json("POST", f"/repos/{repo}/pulls/{number}/comments/{comment_id}/replies", {"body": body})
+
+    def resolve_review_thread(self, repo: str, number: int, root_comment_id: int, max_pages: int = 5) -> bool:
+        """
+        Mark the thread that starts with this comment as resolved. Only GitHub's
+        GraphQL API can. Returns False if no such thread was found.
+        """
+        self._check_target(repo, number)
+        self._check_id(root_comment_id)
+        owner, name = repo.split("/")
+        query = (
+            "query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){"
+            "pullRequest(number:$number){reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor}"
+            "nodes{id isResolved comments(first:1){nodes{databaseId}}}}}}}"
+        )
+        after = None
+        for _ in range(max_pages):
+            data = self._graphql(query, {"owner": owner, "name": name, "number": number, "after": after})
+            try:
+                threads = data["repository"]["pullRequest"]["reviewThreads"]
+                for thread in threads["nodes"]:
+                    first = thread["comments"]["nodes"]
+                    if first and first[0]["databaseId"] == root_comment_id:
+                        if not thread["isResolved"]:
+                            self._graphql(
+                                "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}",
+                                {"id": thread["id"]},
+                            )
+                        return True
+                if not threads["pageInfo"]["hasNextPage"]:
+                    return False
+                after = threads["pageInfo"]["endCursor"]
+            except (KeyError, TypeError) as e:
+                raise GitHubError("GitHub returned an unexpected answer") from e
+        return False
+
+    def _graphql(self, query: str, variables: dict) -> dict:
+        answer = self._read(
+            send(self._http, "POST", "/graphql", json={"query": query, "variables": variables}), ok=(200,)
+        )
+        if not isinstance(answer, dict) or answer.get("errors") or not isinstance(answer.get("data"), dict):
+            errors = answer.get("errors") if isinstance(answer, dict) else None
+            first = errors[0].get("message") if isinstance(errors, list) and errors and isinstance(errors[0], dict) else None
+            raise GitHubError(f"GitHub refused the request: {first}" if first else "GitHub returned an unexpected answer")
+        return answer["data"]
+
+    def _list(self, path: str, max_pages: int, params: dict) -> list[dict]:
+        found: list[dict] = []
+        for page in range(1, max_pages + 1):
+            items = self._get_json(path, params={**params, "per_page": FILES_PER_PAGE, "page": page})
+            if not isinstance(items, list):
+                raise GitHubError("GitHub returned an unexpected answer")
+            found.extend(i for i in items if isinstance(i, dict))
+            if len(items) < FILES_PER_PAGE:
+                break
+        return found
+
+    @staticmethod
+    def _check_id(comment_id: int) -> None:
+        if not isinstance(comment_id, int) or isinstance(comment_id, bool) or comment_id < 1:
+            raise GitHubError("invalid comment id")
+
     def create_check_run(self, repo: str, head_sha: str, name: str, conclusion: str, title: str, summary: str) -> dict:
         """Report a finished check on a commit. Needs the App's "Checks" write permission."""
         if not is_valid_repo_name(repo):

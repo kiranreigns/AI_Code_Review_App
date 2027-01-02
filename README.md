@@ -19,6 +19,7 @@ Reviews code changes with an OpenAI model. It can work from a git repository (sc
 - **Per-repository settings**: a `.ai-review.yaml` file sets which paths are reviewed, extra instructions for the model, and the lowest severity to post.
 - **Web dashboard** (`web/`): sign in with GitHub, then browse repositories, each pull request's reviews and their findings (filter by severity), switch automatic reviews on or off, and see usage.
 - **Accounts and dashboard API**: people sign in with GitHub and see only the repositories they can open on GitHub: their reviews, findings and usage, plus a per-repository switch for automatic reviews.
+- **Pull request chat**: mention the bot in a comment, or reply in one of its threads, to ask about a finding. Commands review, pause or resume a pull request, resolve a thread, and remember team preferences for later reviews.
 - **GitHub App**: install the App on an account, and opening or pushing to a pull request queues a review of its changed files automatically. The review is posted on the pull request as line comments with one-click suggestions, plus a check run. A webhook on a single repository with a personal token works too.
 
 ## Requirements
@@ -51,6 +52,7 @@ SCAN_ROOTS=/home/me/repos            # directories POST /scan may scan (absolute
 # GitHub (see "GitHub" below). Unset GITHUB_WEBHOOK_SECRET disables the webhook endpoint
 GITHUB_WEBHOOK_SECRET=...            # the secret entered in GitHub, at least 16 characters
 GITHUB_APP_ID=123456                 # the GitHub App's id. Needed by workers only
+GITHUB_APP_SLUG=my-review-app        # the App's URL name, to answer comments. API and workers
 GITHUB_APP_PRIVATE_KEY_PATH=/secrets/app.pem   # the App's private key file. Needed by workers only
 # GITHUB_APP_PRIVATE_KEY="-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----\n"   # or the key itself
 WEBHOOK_API_KEY_ID=1                 # optional with an App: default API key that can read webhook reviews
@@ -261,7 +263,7 @@ One App can be installed on any number of accounts and repositories. It needs no
    - **Webhook URL**: `https://your-server/webhooks/github`
    - **Webhook secret**: a random value, for example from `python -c "import secrets; print(secrets.token_hex(32))"`
    - **Repository permissions**: *Contents* read-only, *Pull requests* **read and write** (to post the review), *Checks* **read and write** (to show the result next to other checks). *Metadata* read-only is added automatically.
-   - **Subscribe to events**: *Pull request*
+   - **Subscribe to events**: *Pull request*, and *Issue comment* and *Pull request review comment* to let people talk to the bot. If GitHub doesn't offer *Issue comment*, give the App *Issues* read-only.
    - Leave "Request user authorization (OAuth) during installation" off.
 2. After creating it, note the **App ID** and click **Generate a private key**. A `.pem` file is downloaded.
 3. Configure the server:
@@ -296,6 +298,26 @@ The app keeps track of installations and their repositories from GitHub's `insta
 5. GitHub sends a `ping` straight away. The **Recent Deliveries** tab should show `200` with `{"status": "pong"}`.
 
 For local testing with either option, expose the API with a tunnel such as `ngrok http 8000` or `smee.io` and use its URL as the webhook URL.
+
+#### Talking to the bot
+
+Set `GITHUB_APP_SLUG` for the API and the workers (`python main.py github check` prints it), and subscribe the App to the two comment events. Then, on a pull request, mention `@your-app-slug`, or just reply in a thread the bot started.
+
+| Comment | What happens |
+| --- | --- |
+| `@bot why is this a problem?` | An answer in the same place, using the diff around the comment, the thread and the finding |
+| `@bot review` | Reviews the current commit, also when the pull request is a draft, paused, or automatic reviews are off |
+| `@bot pause` / `resume` | Stops or restarts automatic reviews of this pull request |
+| `@bot resolve` | Inside one of the bot's threads: marks it resolved |
+| `@bot remember <preference>` | Kept for this repository and given to the model in later reviews and answers |
+| `@bot preferences` / `forget <id>` | Lists or removes them |
+| `@bot help` | Lists the commands |
+
+A command without an argument must be the whole line, so `@bot review the locking here` is a question.
+
+**Who is answered.** The repository's owners, members and collaborators, and the pull request's author. `pause`, `resume`, `remember` and `forget` are for owners, members and collaborators only. Bots are never answered. Preferences are only stored when someone asks with `remember`; nothing is learned on its own.
+
+**Safety.** Comments and code are untrusted. They reach the model as marked data, its reply can't notify anyone, and it can't run commands: only the person's own comment can. Each reply costs one model call.
 
 **What happens to a delivery**
 
@@ -457,6 +479,9 @@ While `auto_review` is off for a repository, its pull requests are acknowledged 
 │   ├── accounts.py           # users, sessions, and who may see which repository
 │   ├── github_installations.py  # who installed the App, their repositories, linking to API keys
 │   ├── github_publisher.py   # posts a finished review to its pull request
+│   ├── chat_intake.py        # which pull request comments the bot answers
+│   ├── chat.py               # the comment commands and answers (run by workers)
+│   ├── review_queue.py       # records and queues a review, for a push or a comment
 │   ├── repo_config.py        # .ai-review.yaml: settings, path patterns, validation
 │   ├── job_queue.py          # durable database-backed queue with leases
 │   ├── worker.py             # worker loop
@@ -505,6 +530,9 @@ While `auto_review` is off for a repository, its pull requests are acknowledged 
 | `webhook_events` | One GitHub delivery: delivery id (unique), repository, pull request, commit, status, notes or error, linked changeset and installation, and where its review was posted |
 | `github_installations` | One account that installed the GitHub App: GitHub's installation id, account, status, linked API key |
 | `repositories` | A repository an installation shared with the App: GitHub's id, name, when access was removed, whether automatic reviews are on |
+| `chat_requests` | A pull request comment for the bot: who, where, what it said, and what was done about it |
+| `repository_preferences` | Something the maintainers asked the bot to remember, and when it was removed |
+| `paused_pull_requests` | A pull request whose automatic reviews are paused |
 | `users` | A person who signed in to the dashboard: GitHub's id, login, name, avatar |
 | `user_sessions` | A dashboard sign-in: hash of the session token, expiry, when it was ended |
 | `repository_access` | A repository a user could open on GitHub at their last sign-in, and whether they are admin. The boundary between customers |
@@ -544,10 +572,13 @@ TEST_DATABASE_URL=postgresql+psycopg2://postgres:test@localhost:55432/postgres u
 - **Surrounding code** is only included for a file's latest stored change, because the database stores current file content, not the content at each commit.
 - **Import detection is a heuristic**, and a single hunk larger than the diff limit is truncated.
 - **A request body without a `Content-Length` header** (chunked upload) isn't stopped by the body limit, so put a reverse proxy with its own limit in front of a public deployment. The 50 KB per file and 500 KB total limits still apply once the body is parsed.
-- **Little of this has run against real GitHub.** A full review and an incremental review (a second push) were each posted on one small pull request. That the incremental review leaves out findings already posted, `.ai-review.yaml` and the dashboard sign-in are tested with a faked GitHub only.
+- **Little of this has run against real GitHub.** A full review and an incremental review (a second push) were each posted on one small pull request. That the incremental review leaves out findings already posted, and `.ai-review.yaml` are tested with a faked GitHub only.
 - **Dashboard access is as fresh as the last sign-in.** If someone loses access to a repository on GitHub, they keep seeing its reviews until their session ends (24 hours by default) and they sign in again. Lower `SESSION_TTL_HOURS` to tighten this.
 - **Sign-in has no rate limit yet.** `POST /auth/github/exchange` accepts any number of attempts. Put a limit in front of a public deployment. Rate limiting is planned for the hardening step.
-- **The dashboard has not been used with real GitHub sign-in yet.** Its browser tests run against a mock API that behaves like this one, and the sign-in flow is tested with a stand-in for GitHub's approval page. It needs the App's client secret and callback URL (see "Dashboard API and sign-in").
+- **Talking to the bot has not been tried against real GitHub yet.** Comments, replies and `resolve` are tested with a faked GitHub and a faked model.
+- **The bot answers from what is near the comment.** It gets the diff hunk, the thread and its findings, not the whole repository, and only the most recent comments of a long thread.
+- **A comment edited after posting is not read again**, and preferences can't yet be managed in the dashboard.
+- **Comments are limited only while waiting.** Each installation has a cap on unanswered comments, but no hourly or cost limit until the hardening step.
 - **Times are read as UTC.** The API stores times without a zone, and the dashboard assumes UTC, which is right when the API runs in Docker. An API run directly on a machine in another time zone shows times shifted by the difference.
 - **Finding text is plain text.** The model's explanations are shown as written, not rendered as Markdown. Suggested code is shown in a code block.
 - **The dashboard follows the system's light or dark setting.** There is no toggle.

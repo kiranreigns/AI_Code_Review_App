@@ -321,3 +321,22 @@ def test_signing_in_and_the_dashboard_queries_work_on_postgres(sf):
         repo_id = repos[1]["id"]
         assert client.patch(f"/repositories/{repo_id}", json={"auto_review": False}, headers=people["alice"]) \
             .json()["auto_review"] is False
+
+
+def test_talking_to_the_bot_works_on_postgres(sf, keypair):
+    """Queued comments, the commands' rows and foreign keys, and a review asked for in a comment."""
+    from db.models import ChatRequest, Job, PausedPullRequest, RepositoryPreference
+    from tests.test_chat import Bot
+
+    bot = Bot(sf, keypair)
+    bot.say("@my-review-app pause")
+    bot.say("@my-review-app remember we use tabs")
+    bot.say("@my-review-app review")
+    bot.say("@my-review-app which matters most?")
+    assert bot.say("@my-review-app help", comment_id=101).json()["status"] == "duplicate"
+    with sf() as s:
+        assert [r.status for r in s.query(ChatRequest).order_by(ChatRequest.id)] == ["answered"] * 4
+        assert {j.status for j in s.query(Job)} == {"done"}
+        assert s.query(PausedPullRequest).count() == s.query(RepositoryPreference).count() == 1
+        assert s.query(Changeset).one().status == "completed"
+    assert "we use tabs" in bot.llm.prompts[-1]

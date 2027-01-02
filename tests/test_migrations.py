@@ -19,7 +19,8 @@ from db.models import ApiKey, Base, Changeset, CodeFile
 
 ROOT = Path(__file__).resolve().parent.parent
 APP_TABLES = {
-    "api_keys", "changeset_files", "changesets", "code_files", "commits", "file_commits",
+    "api_keys", "changeset_files", "changesets", "chat_requests", "code_files", "commits", "file_commits",
+    "paused_pull_requests", "repository_preferences",
     "github_installations", "jobs", "repositories", "repository_access", "review_findings", "reviews",
     "user_sessions", "users", "webhook_events",
 }
@@ -357,6 +358,33 @@ def test_the_accounts_migration_links_old_reviews_to_their_repositories_and_can_
         command.downgrade(config, "0008")
     assert not has("webhook_events", "repository_id") and not has("repositories", "auto_review")
     assert not {"users", "user_sessions", "repository_access"} & tables(engine)
+
+
+def test_the_chat_migration_keeps_review_jobs_and_can_be_removed(engine):
+    from alembic import command
+
+    new_tables = {"chat_requests", "repository_preferences", "paused_pull_requests"}
+    upgrade(engine, "0009")
+    assert not new_tables & tables(engine)
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO changesets (id, title, status) VALUES (1, 'old', 'pending')"))
+        conn.execute(text("INSERT INTO jobs (id, changeset_id, status, attempts, max_attempts) "
+                          "VALUES (1, 1, 'queued', 0, 3)"))
+    upgrade(engine)
+    assert new_tables <= tables(engine)
+    with engine.begin() as conn:
+        assert conn.execute(text("SELECT kind, changeset_id FROM jobs")).all() == [("review", 1)]
+        conn.execute(text("INSERT INTO jobs (id, kind, status, attempts, max_attempts) "
+                          "VALUES (2, 'chat', 'queued', 0, 3)"))
+
+    config = migrate._config()
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0009")
+    assert not new_tables & tables(engine)
+    assert "kind" not in {c["name"] for c in inspect(engine).get_columns("jobs")}
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT id FROM jobs")).all() == [(1,)]  # the chat job is gone
 
 
 # --- schema checks -------------------------------------------------------------

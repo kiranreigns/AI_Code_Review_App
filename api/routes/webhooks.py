@@ -3,12 +3,12 @@
 import json
 import logging
 import re
-from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from api.auth import require_api_key
@@ -16,20 +16,23 @@ from api.db_errors import transaction
 from api.deps import get_db
 from api.limits import require_capacity, require_installation_capacity
 from api.schemas import WebhookEventOut
+from core.chat_intake import MAX_BODY_CHARS, MAX_HUNK_CHARS, may_ask, mentions
 from core.github_installations import (
     remove_repositories,
     set_installation_status,
     upsert_installation,
     upsert_repository,
 )
-from core.job_queue import enqueue
-from db.models import ApiKey, Changeset, WebhookEvent
+from core.job_queue import enqueue_chat, utcnow
+from core.review_queue import create_review_event, review_of_commit
+from db.models import ApiKey, ChatRequest, PausedPullRequest, WebhookEvent
 from services.github_webhook import (
+    COMMENT_EVENTS,
     INSTALLATION_EVENTS,
     REVIEWED_ACTIONS,
+    CommentPayload,
     InstallationPayload,
     PullRequestPayload,
-    one_line,
     repo_allowed,
     valid_delivery_id,
     verify_signature,
@@ -67,6 +70,121 @@ def _json_object(body: bytes) -> dict:
 def _usable_key(db: Session, key_id: Optional[int]) -> Optional[ApiKey]:
     key = db.get(ApiKey, key_id) if key_id else None
     return key if key is not None and key.revoked_at is None else None
+
+
+def _paused(db: Session, repository_id: int, pr_number: int) -> bool:
+    return (
+        db.query(PausedPullRequest.id)
+        .filter(PausedPullRequest.repository_id == repository_id, PausedPullRequest.pr_number == pr_number)
+        .first()
+        is not None
+    )
+
+
+def _handle_comment_event(db: Session, request: Request, event: str, data: dict) -> JSONResponse:
+    """A comment on a pull request. Queue it if it is for the bot, from someone the bot answers."""
+    slug = request.app.state.github_app_slug
+    if not slug:
+        return _ignored("replying to comments is not set up (GITHUB_APP_SLUG)")
+    if data.get("action") != "created":
+        return _ignored("only new comments are answered")
+    delivery_id = request.headers.get("x-github-delivery")
+    if not valid_delivery_id(delivery_id):
+        raise HTTPException(status_code=400, detail="Missing or invalid X-GitHub-Delivery header")
+    try:
+        payload = CommentPayload.model_validate(data)
+    except ValidationError:
+        raise HTTPException(status_code=400, detail="The comment payload is missing required fields")
+
+    comment, repo = payload.comment, payload.repository.full_name
+    # Never answer a bot, ourselves included: two bots would talk to each other for ever.
+    if comment.user.type == "Bot" or comment.user.login.lower().endswith("[bot]"):
+        return _ignored("comments from bots are not answered")
+    if payload.installation is None:
+        return _ignored("replying needs the GitHub App")
+    if not repo_allowed(repo, request.app.state.github_allowed_repos):
+        return _ignored("this repository is not in GITHUB_ALLOWED_REPOS")
+
+    if event == "issue_comment":
+        kind = "issue_comment"
+        if payload.issue is None or payload.issue.pull_request is None:
+            return _ignored("only pull request comments are answered")
+        number, pr_user = payload.issue.number, payload.issue.user
+        in_reply_to = None
+    else:
+        kind = "review_comment"
+        if payload.pull_request is None:
+            raise HTTPException(status_code=400, detail="The comment payload is missing required fields")
+        number, pr_user = payload.pull_request.number, payload.pull_request.user
+        in_reply_to = comment.in_reply_to_id
+
+    mentioned = mentions(comment.body, slug)
+    # A reply in a line thread may be for the bot without naming it. The worker
+    # checks whether the bot started that thread.
+    if not mentioned and in_reply_to is None:
+        return _ignored("the bot is not mentioned")
+    is_pr_author = pr_user is not None and pr_user.login == comment.user.login
+    if not may_ask(comment.author_association, is_pr_author):
+        return _ignored("only people with access to the repository, or the pull request's author, are answered")
+
+    existing = (
+        db.query(ChatRequest)
+        .filter(or_(ChatRequest.delivery_id == delivery_id,
+                    and_(ChatRequest.kind == kind, ChatRequest.comment_id == comment.id)))
+        .first()
+    )
+    if existing is not None:
+        return JSONResponse({"status": "duplicate", "chat_request_id": existing.id}, status_code=200)
+
+    with transaction(db):
+        installation = upsert_installation(db, payload.installation.id, repo.split("/")[0])
+        db.flush()
+        repository_id = None
+        if payload.repository.id is not None:
+            repository = upsert_repository(db, installation, payload.repository.id, repo, payload.repository.private)
+            db.flush()
+            repository_id = repository.id
+        installation_id = installation.id
+
+    limit = request.app.state.max_active_per_key
+    waiting = (
+        db.query(ChatRequest)
+        .filter(ChatRequest.installation_id == installation_id, ChatRequest.status == "queued")
+        .count()
+    )
+    if waiting >= limit:
+        raise HTTPException(status_code=429, detail="Too many comments are waiting for an answer",
+                            headers={"Retry-After": "30"})
+
+    with transaction(db):
+        row = ChatRequest(
+            delivery_id=delivery_id,
+            kind=kind,
+            installation_id=installation_id,
+            repository_id=repository_id,
+            repo=repo,
+            pr_number=number,
+            comment_id=comment.id,
+            in_reply_to_id=in_reply_to,
+            author=comment.user.login,
+            author_association=comment.author_association,
+            is_pr_author=is_pr_author,
+            mentioned=mentioned,
+            body=comment.body[:MAX_BODY_CHARS],
+            path=comment.path,
+            line=comment.line or comment.original_line,
+            # The end of a hunk is the part next to the commented line.
+            diff_hunk=comment.diff_hunk[-MAX_HUNK_CHARS:] if comment.diff_hunk else None,
+            status="queued",
+            created_at=utcnow(),
+        )
+        db.add(row)
+        db.flush()
+        enqueue_chat(db, row.id)
+        chat_id = row.id
+
+    logger.info("Queued a comment on %s#%s for an answer (chat request %s)", repo, number, chat_id)
+    return JSONResponse({"status": "queued", "chat_request_id": chat_id}, status_code=202)
 
 
 def _handle_installation_event(db: Session, event: str, data: dict) -> JSONResponse:
@@ -127,13 +245,15 @@ def github_webhook(
     event = request.headers.get("x-github-event", "")
     if event == "ping":
         return JSONResponse({"status": "pong"}, status_code=200)
-    if event != "pull_request" and event not in INSTALLATION_EVENTS:
+    if event != "pull_request" and event not in INSTALLATION_EVENTS and event not in COMMENT_EVENTS:
         shown = event if _EVENT_NAME.match(event) else "unknown"
         return _ignored(f"'{shown}' events are not reviewed")
 
     data = _json_object(body)
     if event in INSTALLATION_EVENTS:
         return _handle_installation_event(db, event, data)
+    if event in COMMENT_EVENTS:
+        return _handle_comment_event(db, request, event, data)
 
     action = data.get("action")
     if action not in REVIEWED_ACTIONS:
@@ -161,18 +281,7 @@ def github_webhook(
             {"status": "duplicate", "event_id": existing.id, "changeset_id": existing.changeset_id},
             status_code=200,
         )
-    already = (
-        db.query(WebhookEvent)
-        .join(Changeset, Changeset.id == WebhookEvent.changeset_id)
-        .filter(
-            WebhookEvent.repo == repo,
-            WebhookEvent.pr_number == pr.number,
-            WebhookEvent.head_sha == pr.head.sha,
-            WebhookEvent.status != "failed",
-            Changeset.status.notin_(("failed", "cancelled")),
-        )
-        .first()
-    )
+    already = review_of_commit(db, repo, pr.number, pr.head.sha)
     if already is not None:  # e.g. reopened without new commits
         return JSONResponse(
             {"status": "duplicate", "reason": "this commit is already reviewed or being reviewed",
@@ -199,6 +308,8 @@ def github_webhook(
             installation_id, linked_key_id = installation.id, installation.api_key_id
         if repository_id is not None and not reviews_on:
             return _ignored("automatic reviews are turned off for this repository")
+        if repository_id is not None and _paused(db, repository_id, pr.number):
+            return _ignored("reviews are paused for this pull request")
 
     # Who can read the review through the API: the key linked to the installation,
     # else the server's default key. An installation's reviews run without either.
@@ -212,37 +323,22 @@ def github_webhook(
         raise HTTPException(status_code=503, detail="The webhook's API key is not set up on this server")
     owner_id = owner.id if owner is not None else None
 
-    title = one_line(pr.title, 200)
     with transaction(db):
-        changeset = Changeset(
-            title=f"{repo}#{pr.number}: {title}"[:200],
-            commit_message=title or None,
-            status="pending",
-            api_key_id=owner_id,
-            created_at=datetime.now(),
-        )  # the files are downloaded by the worker
-        db.add(changeset)
-        db.flush()
-        record = WebhookEvent(
+        record = create_review_event(
+            db,
             delivery_id=delivery_id,
             event=event,
             action=action,
             repo=repo,
             pr_number=pr.number,
             head_sha=pr.head.sha,
-            pr_title=title,
+            title=pr.title,
             sender=payload.sender.login if payload.sender else None,
-            status="received",
-            changeset_id=changeset.id,
             api_key_id=owner_id,
             installation_id=installation_id,
             repository_id=repository_id,
-            received_at=datetime.now(),
         )
-        db.add(record)
-        db.flush()
-        event_id, changeset_id = record.id, changeset.id
-        enqueue(db, changeset_id)
+        event_id, changeset_id = record.id, record.changeset_id
 
     logger.info("Queued review of %s#%s at %s (event %s)", repo, pr.number, pr.head.sha[:7], event_id)
     return {"status": "queued", "event_id": event_id, "changeset_id": changeset_id}

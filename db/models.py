@@ -124,7 +124,10 @@ class Job(Base):
   """A queued review. Workers claim jobs under a time-limited lease (UTC times)."""
   __tablename__ = 'jobs'
   id = Column(Integer, primary_key=True)
-  changeset_id = Column(Integer, ForeignKey('changesets.id'), nullable=False, unique=True)
+  # What the job does: 'review' (a changeset) or 'chat' (answering a comment on a pull request).
+  kind = Column(String, nullable=False, default='review', server_default='review')
+  changeset_id = Column(Integer, ForeignKey('changesets.id'), unique=True)  # set for a review job
+  chat_request_id = Column(Integer, ForeignKey('chat_requests.id'), unique=True)  # set for a chat job
   # queued -> running -> done | failed. A running job whose lease expires is
   # picked up again (its worker crashed), until max_attempts is reached.
   status = Column(String, nullable=False, default='queued', index=True)
@@ -249,3 +252,57 @@ class RepositoryAccess(Base):
   user_id = Column(Integer, ForeignKey('users.id'), nullable=False, index=True)
   repository_id = Column(Integer, ForeignKey('repositories.id'), nullable=False, index=True)
   admin = Column(Boolean, nullable=False, default=False)  # GitHub's admin permission on the repository
+
+
+class ChatRequest(Base):
+  """A comment on a pull request that the bot may need to answer. Only extracted fields are kept."""
+  __tablename__ = 'chat_requests'
+  __table_args__ = (UniqueConstraint('kind', 'comment_id', name='uq_chat_request_comment'),)
+  id = Column(Integer, primary_key=True)
+  delivery_id = Column(String, nullable=False, unique=True)
+  kind = Column(String, nullable=False)  # issue_comment (the conversation) | review_comment (a line thread)
+  installation_id = Column(Integer, ForeignKey('github_installations.id'), nullable=False, index=True)
+  repository_id = Column(Integer, ForeignKey('repositories.id'), index=True)
+  repo = Column(String, nullable=False)  # owner/name
+  pr_number = Column(Integer, nullable=False)
+  comment_id = Column(BigInteger, nullable=False)  # GitHub's id of the comment
+  in_reply_to_id = Column(BigInteger)  # a review comment that answers another: the thread's first comment
+  author = Column(String, nullable=False)  # GitHub login of the commenter
+  author_association = Column(String)  # OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, NONE, ...
+  is_pr_author = Column(Boolean, nullable=False, default=False)
+  mentioned = Column(Boolean, nullable=False, default=False)  # the comment names the bot
+  body = Column(Text, nullable=False)
+  path = Column(String)  # review comments: the file, and the lines the thread is on
+  line = Column(Integer)
+  diff_hunk = Column(Text)
+  # queued -> answered | ignored | failed. `outcome` says what was done, or why not.
+  status = Column(String, nullable=False, default='queued', index=True)
+  command = Column(String)
+  outcome = Column(Text)
+  reply_comment_id = Column(BigInteger)
+  created_at = Column(DateTime)
+  finished_at = Column(DateTime)
+  installation = relationship('GitHubInstallation')
+
+
+class RepositoryPreference(Base):
+  """Something the maintainers asked the bot to keep in mind for a repository ("@bot remember ...")."""
+  __tablename__ = 'repository_preferences'
+  id = Column(Integer, primary_key=True)
+  repository_id = Column(Integer, ForeignKey('repositories.id'), nullable=False, index=True)
+  text = Column(String, nullable=False)
+  created_by = Column(String, nullable=False)  # GitHub login
+  source_comment_id = Column(BigInteger)
+  created_at = Column(DateTime)
+  removed_at = Column(DateTime)
+
+
+class PausedPullRequest(Base):
+  """A pull request whose automatic reviews were paused ("@bot pause")."""
+  __tablename__ = 'paused_pull_requests'
+  __table_args__ = (UniqueConstraint('repository_id', 'pr_number', name='uq_paused_pull_request'),)
+  id = Column(Integer, primary_key=True)
+  repository_id = Column(Integer, ForeignKey('repositories.id'), nullable=False, index=True)
+  pr_number = Column(Integer, nullable=False)
+  paused_by = Column(String, nullable=False)
+  created_at = Column(DateTime)

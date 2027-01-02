@@ -182,6 +182,7 @@ def cmd_worker(args) -> int:
     except migrate.SchemaOutOfDate as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
+    from core.chat import build_chat_handler
     from core.github_pipeline import build_github_hooks_from_env
 
     try:
@@ -197,6 +198,8 @@ def cmd_worker(args) -> int:
             get_session, get_default_client,
             poll_interval=args.poll_interval, lease_seconds=args.lease_seconds,
             prepare=preparer, publish=publisher,
+            chat=build_chat_handler(preparer.app, os.getenv("GITHUB_APP_SLUG"),
+                                    int(os.getenv("MAX_ACTIVE_PER_KEY") or 10)),
         )
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)
@@ -273,6 +276,9 @@ def _github_check() -> int:
         print(f"Error: {e}", file=sys.stderr)
         return 1
     print(f"OK: authenticated as GitHub App '{info.get('slug') or info.get('name')}' (id {info.get('id')}).")
+    slug = info.get("slug")
+    if slug and os.getenv("GITHUB_APP_SLUG", "").strip().lstrip("@").lower() != str(slug).lower():
+        print(f"To let people talk to the bot in pull request comments, set GITHUB_APP_SLUG={slug}")
     return 0
 
 
