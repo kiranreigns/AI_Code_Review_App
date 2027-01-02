@@ -28,19 +28,21 @@ test.beforeEach(async ({ page }) => {
 
 test.describe("signing in", () => {
   test("the page itself is refused before it is sent, when there is no session", async ({ request }) => {
-    for (const path of ["/", "/usage", "/repos/1", "/reviews/1"]) {
+    for (const path of ["/usage", "/repos/1", "/reviews/1"]) {
       const response = await request.get(path, { maxRedirects: 0 });
       expect(response.status(), path).toBe(307);
       expect(response.headers().location, path).toMatch(/\/login$/);
     }
   });
 
-  test("someone without a session is sent to the sign-in page", async ({ page }) => {
+  test("someone without a session sees the product page at the front, and signs in for anything else", async ({ page }) => {
     await page.goto("/");
-    await expect(page).toHaveURL(/\/login$/);
-    await expect(page.getByRole("link", { name: "Sign in with GitHub" })).toBeVisible();
+    await expect(page).toHaveURL(`${WEB}/`);
+    await expect(page.getByRole("heading", { level: 1, name: /first review arrives/ })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Repositories" })).toHaveCount(0);
     await page.goto("/usage");
     await expect(page).toHaveURL(/\/login$/);
+    await expect(page.getByRole("link", { name: "Sign in with GitHub" })).toBeVisible();
   });
 
   test("the whole round trip through GitHub ends signed in, with the token out of reach of scripts", async ({ page }) => {
@@ -96,7 +98,7 @@ test.describe("signing in", () => {
     await expect(page).toHaveURL(/\/login$/);
     expect((await mockState(page)).loggedOut).toBe(1);
     expect((await page.context().cookies()).find((c) => c.name === "cr_session")).toBeUndefined();
-    await page.goto("/");
+    await page.goto("/usage");
     await expect(page).toHaveURL(/\/login$/);
   });
 
@@ -105,6 +107,33 @@ test.describe("signing in", () => {
     await page.goto("/");
     await expect(page).toHaveURL(/\/login$/);
   });
+});
+
+test.describe("the product page", () => {
+  const HEADINGS = [/first review arrives/, "From push to verdict, without a nudge.", "Read it where you work."];
+
+  for (const reducedMotion of ["no-preference", "reduce"] as const) {
+    test(`everything is readable by the end, motion: ${reducedMotion}`, async ({ page }) => {
+      const errors: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      page.on("console", (message) => message.type() === "error" && errors.push(message.text()));
+      await page.emulateMedia({ reducedMotion });
+      await page.goto("/");
+      for (const name of HEADINGS) {
+        const heading = page.getByRole("heading", { name });
+        await heading.scrollIntoViewIfNeeded();
+        await expect(heading).toBeVisible();
+      }
+      await page.getByRole("heading", { name: /Put a reviewer/ }).scrollIntoViewIfNeeded();
+      for (const comment of await page.locator("[data-comment]").all()) await expect(comment).toHaveCSS("opacity", "1");
+      // The steps are pinned and shown one at a time only when motion is welcome.
+      await expect(page.locator("#how[data-pinned]")).toHaveCount(reducedMotion === "reduce" ? 0 : 1);
+      if (reducedMotion === "reduce") {
+        for (const panel of await page.locator("[data-panel]").all()) await expect(panel).toBeVisible();
+      }
+      expect(errors).toEqual([]);
+    });
+  }
 });
 
 test.describe("repositories", () => {

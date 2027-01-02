@@ -26,7 +26,9 @@ export default async function LoginPage({ searchParams }: PageProps<"/login">) {
         <SampleReview />
       </div>
       <div className="flex flex-col items-center justify-center gap-6 bg-sidebar px-8 py-12 text-center lg:border-l">
-        <Logo className="size-14" />
+        <a href="/welcome" aria-label="About CodeHorse">
+          <Logo className="size-14" />
+        </a>
         <div className="space-y-1.5">
           <h1 className="text-xl font-semibold">Sign in to CodeHorse</h1>
           <p className="text-sm text-muted-foreground">See the reviews of your pull requests.</p>

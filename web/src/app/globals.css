@@ -214,6 +214,16 @@
   animation: flag 300ms ease-out forwards;
 }
 
+/* Keeps the opening sequence from flashing into place before it starts. If the script never gets
+   that far, the content shows by itself. */
+@media (prefers-reduced-motion: no-preference) {
+  html.js [data-intro] {
+    visibility: hidden;
+    animation: unhide 0s 2.5s forwards;
+  }
+}
+@keyframes unhide { to { visibility: visible; } }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 1ms !important;

@@ -12,7 +12,7 @@ export const metadata: Metadata = {
 };
 
 // Dark unless this person chose light. Applied before the first paint, so the page doesn't flash.
-const THEME_SCRIPT = `try { if (localStorage.getItem("theme") !== "light") document.documentElement.classList.add("dark"); } catch { document.documentElement.classList.add("dark"); }`;
+const THEME_SCRIPT = `document.documentElement.classList.add("js"); try { if (localStorage.getItem("theme") !== "light") document.documentElement.classList.add("dark"); } catch { document.documentElement.classList.add("dark"); }`;
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
