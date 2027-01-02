@@ -7,7 +7,7 @@ const geistSans = Geist({ variable: "--font-geist-sans", subsets: ["latin"] });
 const geistMono = Geist_Mono({ variable: "--font-geist-mono", subsets: ["latin"] });
 
 export const metadata: Metadata = {
-  title: { default: "AI Code Review", template: "%s · AI Code Review" },
+  title: { default: "CodeHorse", template: "%s · CodeHorse" },
   description: "Reviews of your pull requests, with findings tied to the lines they are about.",
 };
 

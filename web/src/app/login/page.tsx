@@ -20,7 +20,7 @@ export default async function LoginPage({ searchParams }: PageProps<"/login">) {
     <main className="flex min-h-screen items-center justify-center p-6">
       <Card className="w-full max-w-sm">
         <CardHeader>
-          <CardTitle className="text-xl">AI Code Review</CardTitle>
+          <CardTitle className="text-xl">CodeHorse</CardTitle>
           <CardDescription>Sign in to see the reviews of your pull requests.</CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">

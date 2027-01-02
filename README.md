@@ -1,4 +1,4 @@
-# AI Code Review App
+# CodeHorse
 
 Reviews code changes with an OpenAI model. It can work from a git repository (scan it, then review its commits from the command line) or as an HTTP API that accepts diffs and reviews them in the background.
 
@@ -386,7 +386,7 @@ min_severity: minor           # critical | major | minor | nit. Findings below t
 **Posting the review to the pull request** (GitHub App only). When the review finishes, the worker posts it:
 
 - **One pull request review** on the reviewed commit. Its body has the finding counts and a summary per file. Each finding with a line is a comment on that line, and a finding with replacement code becomes a GitHub *suggestion* the author can apply with one click. Findings about a whole file, and any beyond the 50 most serious, are listed in the body.
-- **One check run** named "AI Code Review" with the counts by severity. Its result is `success`, or `neutral` when there are critical or major findings. It never fails the commit.
+- **One check run** named "CodeHorse" with the counts by severity. Its result is `success`, or `neutral` when there are critical or major findings. It never fails the commit.
 - The review is always a plain comment. It never approves and never requests changes.
 
 Each event shows what happened in `review_status`: `posted`, `failed`, `skipped`, or `null` while it hasn't been posted yet. `review_error` has the reason and `review_url` links to the review.

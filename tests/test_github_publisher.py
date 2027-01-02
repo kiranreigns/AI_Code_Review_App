@@ -135,7 +135,7 @@ def test_a_finished_review_is_posted_as_one_pull_request_review(client, sf, keyp
         "body": "<!-- ai-code-review finding:1 -->\n\n**Problem here**\n\n_major · bug_\n\nBecause.",
     }]
     body = payload["body"]
-    assert body.startswith("## AI Code Review")
+    assert body.startswith("## CodeHorse")
     assert "1 finding: 1 major." in body and "Reviewed 1 file at `aaaaaaa`" in body
     assert "- `a.py`: Adds three lines." in body
 
@@ -192,7 +192,7 @@ def test_the_check_run_reports_counts_and_never_fails_the_commit(client, sf, key
     llm = StructuredLLM(finding(severity="critical"), finding(line=3, severity="nit"), finding(line=4, severity="nit"))
     review_pr(client, sf, github, keypair, llm=llm)
     (check,) = github.posted_checks
-    assert check["name"] == "AI Code Review" and check["head_sha"] == SHA
+    assert check["name"] == "CodeHorse" and check["head_sha"] == SHA
     assert check["status"] == "completed" and check["conclusion"] == "neutral"
     assert check["output"]["title"] == "3 findings: 1 critical, 2 nit."
     assert "| critical | 1 |" in check["output"]["summary"] and "| nit | 2 |" in check["output"]["summary"]
@@ -430,7 +430,7 @@ def test_a_review_posted_by_a_crashed_attempt_is_recognised(client, sf, keypair)
     github.existing_reviews = [
         {"id": 1, "body": "someone else's review"},
         {"id": 2, "body": None},
-        {"id": 777, "body": f"## AI Code Review\n{marker(event)}\n...", "html_url": "https://github.com/octo/app/pull/7#r777"},
+        {"id": 777, "body": f"## CodeHorse\n{marker(event)}\n...", "html_url": "https://github.com/octo/app/pull/7#r777"},
     ]
     app = github.app(keypair[0])
     Worker(sf, lambda: StructuredLLM(finding()), prepare=GitHubPreparer(app=app), publish=GitHubPublisher(app)).drain()

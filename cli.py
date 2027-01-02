@@ -298,7 +298,7 @@ def cmd_db(args) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="code-review", description="AI code review assistant")
+    parser = argparse.ArgumentParser(prog="code-review", description="CodeHorse: AI code review assistant")
     parser.add_argument("-v", "--verbose", action="store_true", help="Show log messages")
     sub = parser.add_subparsers(dest="command", required=True)
 

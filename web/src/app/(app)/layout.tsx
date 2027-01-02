@@ -20,7 +20,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
       <header className="border-b">
         <div className="mx-auto flex h-14 max-w-5xl items-center gap-6 px-4">
           <Link href="/" className="font-semibold">
-            AI Code Review
+            CodeHorse
           </Link>
           <nav className="flex gap-4 text-sm" aria-label="Main">
             {NAV.map((item) => {

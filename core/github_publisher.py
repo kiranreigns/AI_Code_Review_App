@@ -23,7 +23,7 @@ from services.review_schema import SEVERITIES
 
 logger = logging.getLogger(__name__)
 
-CHECK_NAME = "AI Code Review"
+CHECK_NAME = "CodeHorse"
 MAX_INLINE_COMMENTS = 50  # the rest are listed in the review body
 MAX_BODY_CHARS = 60000  # GitHub's limit is 65536
 MAX_COMMENT_CHARS = 60000
@@ -206,7 +206,7 @@ class ReviewPost:
             headline += (f" {self.below_minimum} finding{'s' if self.below_minimum != 1 else ''} below this "
                          f"repository's minimum severity ({self.event.min_severity}) "
                          f"{'are' if self.below_minimum != 1 else 'is'} not shown.")
-        parts = [f"## AI Code Review\n{marker(self.event)}", headline]
+        parts = [f"## CodeHorse\n{marker(self.event)}", headline]
         if self.summaries:
             lines = [f"- {code(path)}: {plain(summary)}" for path, summary in self.summaries[:MAX_LISTED_FILES]]
             parts.append("### Summary\n" + "\n".join(lines))

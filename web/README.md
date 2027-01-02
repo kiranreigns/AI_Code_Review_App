@@ -1,6 +1,6 @@
 # Dashboard
 
-The web dashboard for AI Code Review: Next.js (App Router, TypeScript), Tailwind CSS with shadcn/ui, and TanStack Query. It is a client of the FastAPI server in the parent directory and has no database of its own.
+The web dashboard for CodeHorse: Next.js (App Router, TypeScript), Tailwind CSS with shadcn/ui, and TanStack Query. It is a client of the FastAPI server in the parent directory and has no database of its own.
 
 ```bash
 cd web
