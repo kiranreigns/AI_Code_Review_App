@@ -24,9 +24,15 @@ export async function GET(request: NextRequest) {
   const state = params.get("state");
   const code = params.get("code");
   const expected = request.cookies.get(STATE_COOKIE)?.value;
+  // Coming from GitHub's install page. People also get there from GitHub itself, without a state
+  // from us. Its code and installation_id are then not trusted: sign in again from the start, which
+  // GitHub answers at once for someone who already approved the App.
+  const installed = params.has("installation_id") || params.has("setup_action");
   // The state must be the one this browser was given. Otherwise someone else
   // started this sign-in, and finishing it would sign this browser in as them.
-  if (!state || !expected || !sameValue(state, expected)) return fail("state");
+  if (!state || !expected || !sameValue(state, expected)) {
+    return installed ? NextResponse.redirect(`${origin}/auth/login`) : fail("state");
+  }
   if (params.get("error") || !code) return fail("denied");
 
   let session: Exchange;

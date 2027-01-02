@@ -41,7 +41,3 @@ export function AccountPicker({
     </label>
   );
 }
-
-export function installUrl(): string | undefined {
-  return process.env.NEXT_PUBLIC_GITHUB_APP_URL || undefined;
-}

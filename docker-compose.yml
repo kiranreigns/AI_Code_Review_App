@@ -64,8 +64,6 @@ services:
   web:
     build:
       context: ./web
-      args:
-        NEXT_PUBLIC_GITHUB_APP_URL: ${NEXT_PUBLIC_GITHUB_APP_URL:-}
     image: ai-code-review-web:local
     ports:
       # If something else already uses port 3000, set WEB_PORT (and WEB_PUBLIC_URL) in .env.
